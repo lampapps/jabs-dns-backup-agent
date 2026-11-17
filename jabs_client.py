@@ -2,11 +2,11 @@
 """
 jabs_client.py — Minimal HTTP client for the JABS Agent Monitoring API.
 
-Implements the endpoints described in the JABS project's
-AGENTS_API_GUIDE.md (repo root of the main jabs_dev project, not part of
-this standalone dns_backup_agent repo):
+Implements the endpoints described in docs/AGENTS_API_GUIDE.md of the
+JABS dashboardv2 repo (not part of this standalone dns_backup_agent repo):
     POST /api/monitoring/events
     POST /api/monitoring/target-purged
+    POST /api/v2/jobs          (dashboard 0.4.0 or newer)
 
 This exists so dns_backup.sh (a bash script) can report activity to a
 JABS dashboard without hand-rolling JSON in bash. It's intentionally
@@ -19,9 +19,10 @@ Design goals, matching the guide's "treat as fire-and-forget" note:
     so a flaky/absent JABS server never breaks the calling backup job.
   - Short default timeout (10s) so a hung server doesn't stall the caller.
 
-Auth: every request must include the agent's API key via the `--agent-key`
-argument (or the JABS_AGENT_KEY environment variable), sent as the
-X-API-Key header. Register the agent on the dashboard's Agents page to
+Auth: every request must include the agent's API key, sent as the
+X-API-Key header. Pass it in the JABS_AGENT_KEY environment variable (a
+command-line --agent-key is visible to every user in `ps`, so avoid it).
+Register the agent on the dashboard (python -m app agent add NAME) to
 obtain a key.
 
 Usage:
@@ -47,6 +48,14 @@ heartbeat (no backup job created/updated) — see AGENTS_API_GUIDE.md.
 Call `purge` right after deleting specific rotated-out artifact(s) whose
 external_id was previously reported on an `event` call's backup_complete,
 to mark the matching run(s) as purged on the dashboard.
+
+    jabs_client.py jobs --server-url URL [--hostname H] --job-name J \
+        [--cron EXPR] --target NAME SOURCE DESTINATION [--target ...]
+
+Reports what the job copies (and when cron runs it) for the dashboard's
+Agents page. Each call replaces the previous report, so send every target.
+A set --cron counts as an enabled schedule: this client cannot see the
+crontab. Events also take --hostname, the machine the script runs on.
 
 See AGENTS_API_GUIDE.md for full field semantics and server behavior.
 """
@@ -136,9 +145,35 @@ def cmd_event(args):
         payload["error_code"] = args.error_code
     if args.external_id is not None and args.external_id != "":
         payload["external_id"] = args.external_id
+    if args.hostname:
+        payload["hostname"] = args.hostname
 
     url = args.server_url.rstrip("/") + "/api/monitoring/events"
     status, body = _post(url, payload, args.timeout, args.agent_key)
+    _report(status, body)
+
+
+def build_jobs_payload(args):
+    """The /api/v2/jobs body for `jobs`: one job, one target per --target, the schedule from --cron."""
+    job = {
+        "job_name": args.job_name,
+        "schedules": [{"cron": cron, "enabled": True} for cron in (args.cron or []) if cron],
+        "targets": [{"name": name, "source": source, "destination": destination}
+                    for name, source, destination in (args.target or [])],
+    }
+    payload = {"jobs": [job]}
+    if args.hostname:
+        payload["hostname"] = args.hostname
+    return payload
+
+
+def cmd_jobs(args):
+    url = args.server_url.rstrip("/") + "/api/v2/jobs"
+    status, body = _post(url, build_jobs_payload(args), args.timeout, args.agent_key)
+    if status == 404:
+        # An older dashboard: not an error worth a warning on every run.
+        print("jabs_client: this dashboard has no /api/v2/jobs (needs dashboard 0.4.0 or newer)")
+        return
     _report(status, body)
 
 
@@ -201,7 +236,16 @@ def build_parser():
     ev.add_argument("--error-message")
     ev.add_argument("--cron-schedule", help="Comma-separated cron expression(s) for job_name's schedule")
     ev.add_argument("--external-id", help="Opaque ID of the artifact this run produced (e.g. image filename)")
+    ev.add_argument("--hostname", help="The machine this agent runs on")
     ev.set_defaults(func=cmd_event)
+
+    jb = sub.add_parser("jobs", parents=[common], help="POST /api/v2/jobs")
+    jb.add_argument("--job-name", required=True)
+    jb.add_argument("--hostname", help="The machine this agent runs on")
+    jb.add_argument("--cron", action="append", help="A cron expression the job runs on; repeat for several")
+    jb.add_argument("--target", nargs=3, action="append", metavar=("NAME", "SOURCE", "DESTINATION"),
+                    help="One thing the job copies; repeat for several")
+    jb.set_defaults(func=cmd_jobs)
 
     pg = sub.add_parser("purge", parents=[common], help="POST /api/monitoring/target-purged")
     pg.add_argument("--target-id", required=True)

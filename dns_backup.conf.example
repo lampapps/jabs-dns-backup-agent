@@ -12,30 +12,32 @@ DNS1_HOST="10.10.1.2"
 DNS2_HOST="10.10.1.3"
 
 # ── JABS agent monitoring (optional) ──────────────────────────────────────
-# Reports each node's imaging run as a job to a JABS dashboard, via
-# jabs_client.py (a small stdlib-only Python HTTP client — requires
-# python3, no pip install needed). Set JABS_DASHBOARD_URL="" (or leave unset)
-# to disable — everything below is then ignored. (JABS_SERVER_URL is still
-# accepted as a deprecated alias.)
+# Reports each node's imaging run, and what the job copies, to a JABS
+# dashboard via jabs_client.py (a small stdlib-only Python HTTP client —
+# requires python3, no pip install needed).
 #
-# IMPORTANT: register this agent on the JABS dashboard's Agents page first —
-# there is no self-registration API. Registering returns a unique API key;
-# paste it into JABS_AGENT_KEY below.
-JABS_DASHBOARD_URL="http://<server-ip>:5001"  #:5000 for production,:5001 for development as set in your dashboard .env file
-
-# API key for this agent, generated when you register it on the dashboard.
-JABS_AGENT_KEY=""
+# The dashboard URL and the agent key are secrets: set JABS_DASHBOARD_URL and
+# JABS_AGENT_KEY in .env (see .env.example), not here. A value left in this
+# file is ignored, with a warning. Leave JABS_DASHBOARD_URL out of .env to
+# disable reporting.
+#
+# Register this agent first, on the dashboard host (it prints the key once):
+#   python -m app agent add DNS --host <this machine>
+#   python -m app agent set DNS --grace-minutes 10080
+# The second command is needed because the script only talks to the dashboard
+# while it runs: with the default 60 minutes the agent would show as down
+# between runs. 10080 (7 days) is the longest the dashboard allows.
 
 # Name shown in the dashboard's Job Name column. One job name covers the
 # entire run of this script (both DNS nodes) — it is not per-node; each
-# node still shows its own host as its target.
+# node is a target of it (DNS1, DNS2).
 JOB_NAME="DNS Backup"
 
 # Optional: cron expression matching this script's entry in the host's
-# crontab (e.g. "0 3 1 * *"). Purely advisory — reported to the dashboard
-# to compute its "Next Event" column; this script still only runs whenever
-# cron actually invokes it, regardless of this value.
-#JOB_CRON="0 3 1 * *"
+# crontab (e.g. "0 1 * * 2" for Tuesdays at 01:00). Shown on the dashboard as
+# the job's schedule, marked enabled. Advisory: the script cannot see the
+# crontab, so keep the two in step; it only runs when cron invokes it.
+#JOB_CRON="0 1 * * 2"
 
 # ── Email alerts (optional, independent of the dashboard) ─────────────────
 # Sends an immediate email when a node's imaging fails, a node's services
@@ -63,6 +65,9 @@ BACKUP_BASE_DIR="/mnt/nas-unas/backups"
 
 # Days to retain old image files (0 = keep forever)
 #IMAGE_RETENTION_DAYS=90
+
+# Machine name reported to the dashboard (default: this machine's hostname).
+#JABS_HOSTNAME=""
 
 # Per-request timeout (seconds) for calls to the JABS dashboard.
 #JABS_TIMEOUT=10

@@ -18,6 +18,7 @@
 #
 # Config file (sourced if present, in the same directory as this script):
 #   dns_backup.conf
+# Secrets (dashboard URL and key, SMTP login) are read from .env next to it, never from the conf.
 #
 #   python3      — only required if JABS_DASHBOARD_URL or EMAIL_SMTP_SERVER is
 #                  set (see below). Used to run jabs_client.py, which reports
@@ -26,14 +27,11 @@
 #                  Debian/Ubuntu : sudo apt install python3
 #                  RHEL/Fedora   : sudo dnf install python3
 #
-# Cron example (monthly at 03:00, on your workstation):
-#   0 3 1 * * /usr/local/sbin/dns_backup.sh
+# Cron example (weekly, Tuesdays at 01:00, on your workstation):
+#   0 1 * * 2 /usr/local/sbin/dns_backup.sh
 # =============================================================================
 
 set -uo pipefail
-
-# Reported to the JABS dashboard as this agent's version. 
-readonly SCRIPT_VERSION="0.3.1"
 
 # -----------------------------------------------------------------------------
 # CONFIGURATION — defaults; override in dns_backup.conf or environment
@@ -71,6 +69,14 @@ IMAGE_RETENTION_DAYS="${IMAGE_RETENTION_DAYS:-90}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly CONFIG_FILE="${SCRIPT_DIR}/dns_backup.conf"
 
+# Reported to the JABS dashboard as this agent's version; the number lives in the VERSION file next to this script.
+SCRIPT_VERSION="$(tr -d '[:space:]' < "${SCRIPT_DIR}/VERSION" 2>/dev/null || true)"
+if ! [[ "$SCRIPT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "WARN: VERSION file missing or malformed; reporting version 'unknown'" >&2
+    SCRIPT_VERSION="unknown"
+fi
+readonly SCRIPT_VERSION
+
 if [[ -f "$CONFIG_FILE" ]]; then
     # shellcheck source=/dev/null
     source "$CONFIG_FILE"
@@ -79,12 +85,41 @@ fi
 # ── JABS agent monitoring — defaults, so a config from before this feature
 # existed still loads fine (JABS reporting simply stays disabled) ─────────
 JABS_CLIENT="${SCRIPT_DIR}/jabs_client.py"
-# JABS_DASHBOARD_URL is the current name; JABS_SERVER_URL still works as a
-# deprecated alias for configs written before the Dashboard rename.
-: "${JABS_DASHBOARD_URL:=${JABS_SERVER_URL:-}}"
-: "${JABS_AGENT_KEY:=}"
+readonly ENV_FILE="${SCRIPT_DIR}/.env"
+
+# dotenv_get KEY  →  prints KEY's value from .env (an optional `export`, surrounding quotes removed;
+# the last one wins), or nothing. Parsed, never sourced, so .env cannot run code.
+dotenv_get() {
+    local key="$1" line k v value=""
+    [[ -r "$ENV_FILE" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
+        line="${line#export }"
+        k="${line%%=*}"; v="${line#*=}"
+        k="${k#"${k%%[![:space:]]*}"}"; k="${k%"${k##*[![:space:]]}"}"
+        v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+        if (( ${#v} >= 2 )) && [[ "${v:0:1}" == [\'\"] && "${v:0:1}" == "${v: -1}" ]]; then
+            v="${v:1:${#v}-2}"
+        fi
+        [[ "$k" == "$key" ]] && value="$v"
+    done < "$ENV_FILE"
+    printf '%s' "$value"
+}
+
+# The dashboard URL and key are secrets, so only .env supplies them: a value in dns_backup.conf or the
+# environment is ignored, and main() warns when the conf still has one.
+JABS_SECRETS_IN_CONF=false
+if [[ -f "$CONFIG_FILE" ]] \
+        && grep -Eq '^[[:space:]]*(export[[:space:]]+)?(JABS_DASHBOARD_URL|JABS_SERVER_URL|JABS_AGENT_KEY)=' "$CONFIG_FILE"; then
+    JABS_SECRETS_IN_CONF=true
+fi
+JABS_DASHBOARD_URL="$(dotenv_get JABS_DASHBOARD_URL)"
+JABS_AGENT_KEY="$(dotenv_get JABS_AGENT_KEY)"
 JABS_AGENT_VERSION="${SCRIPT_VERSION}"
 : "${JABS_TIMEOUT:=10}"
+# The machine this script runs on, reported with every request (the dashboard shows it beside the job).
+: "${JABS_HOSTNAME:=${HOSTNAME:-}}"
 
 # Single job name covering the entire run (both nodes); each node still
 # reports its own host as the job target (target_id/target_label).
@@ -387,7 +422,7 @@ _alert_node_failure() {
 # JABS agent monitoring
 # -----------------------------------------------------------------------------
 # Reports each node's imaging run to a JABS dashboard's Agent Monitoring API
-# (see AGENTS_API_GUIDE.md in the jabs-dashboard repo). Disabled entirely
+# (see docs/AGENTS_API_GUIDE.md in the dashboardv2 repo). Disabled entirely
 # when JABS_DASHBOARD_URL is empty.
 #
 # JOB_NAME (configurable via dns_backup.conf) is shared across both nodes
@@ -415,6 +450,31 @@ generate_uuid() {
     fi
 }
 
+# _jabs_call SUBCOMMAND [args]...  →  runs jabs_client.py. Fire-and-forget: it never fails the caller. The
+# key travels in the environment, not on the command line (where `ps` shows it). The first rejected or
+# unreachable request of a run is logged, since the client itself always exits 0.
+_JABS_WARNED=false
+_jabs_call() {
+    local sub="$1"; shift
+    local host_args=()
+    [[ "$sub" != purge && -n "${JABS_HOSTNAME}" ]] && host_args=(--hostname "${JABS_HOSTNAME}")
+
+    local output
+    if ! output="$(JABS_AGENT_KEY="${JABS_AGENT_KEY}" python3 "${JABS_CLIENT}" "$sub" \
+            --server-url "${JABS_DASHBOARD_URL}" \
+            --timeout "${JABS_TIMEOUT}" \
+            ${host_args[@]+"${host_args[@]}"} "$@" 2>&1)"; then
+        log_warn "JABS ${sub} failed to send: ${output}"
+        return 0
+    fi
+    if [[ "$output" == *"jabs_client: HTTP "* || "$output" == *"jabs_client: request failed"* ]] \
+            && ! "$_JABS_WARNED"; then
+        _JABS_WARNED=true
+        log_warn "JABS ${sub}: ${output}"
+    fi
+    return 0
+}
+
 # jabs_event [--flag value]...
 # Thin wrapper around jabs_client.py's `event` subcommand. Fire-and-forget:
 # no-op when JABS is disabled; sent even during --dry-run so the dashboard
@@ -437,17 +497,19 @@ jabs_event() {
         done
     fi
 
-    local output
-    if ! output="$(python3 "${JABS_CLIENT}" event \
-            --server-url "${JABS_DASHBOARD_URL}" \
-            --agent-key "${JABS_AGENT_KEY}" \
-            --version "${JABS_AGENT_VERSION}" \
-            --agent-type "DNS Backup" \
-            --timeout "${JABS_TIMEOUT}" \
-            "${args[@]}" 2>&1)"; then
-        log_warn "JABS event failed to send: ${output}"
-        return 0
-    fi
+    _jabs_call event --version "${JABS_AGENT_VERSION}" --agent-type "DNS Backup" "${args[@]}"
+    return 0
+}
+
+# jabs_jobs  →  tells the dashboard what this job copies and when cron runs it, for the Agents page (POST
+# /api/v2/jobs). The schedule is JOB_CRON: the script cannot see the crontab, so a set JOB_CRON counts as enabled.
+jabs_jobs() {
+    jabs_enabled || return 0
+    local args=(--job-name "${JOB_NAME}"
+        --target DNS1 "${DNS1_HOST}:${SD_DEVICE}" "${BACKUP_BASE_DIR}/${DNS1_HOST}/"
+        --target DNS2 "${DNS2_HOST}:${SD_DEVICE}" "${BACKUP_BASE_DIR}/${DNS2_HOST}/")
+    [[ -n "${JOB_CRON}" ]] && args+=(--cron "${JOB_CRON}")
+    _jabs_call jobs "${args[@]}"
     return 0
 }
 
@@ -459,15 +521,7 @@ jabs_event() {
 jabs_purge() {
     jabs_enabled || return 0
 
-    local output
-    if ! output="$(python3 "${JABS_CLIENT}" purge \
-            --server-url "${JABS_DASHBOARD_URL}" \
-            --agent-key "${JABS_AGENT_KEY}" \
-            --timeout "${JABS_TIMEOUT}" \
-            "$@" 2>&1)"; then
-        log_warn "JABS purge failed to send: ${output}"
-        return 0
-    fi
+    _jabs_call purge "$@"
     return 0
 }
 
@@ -782,7 +836,7 @@ Options:
   --help         Show this help message
 
 Configuration is read from dns_backup.conf in the same directory as this script.
-Email alert credentials (JABS_SMTP_USERNAME/JABS_SMTP_PASSWORD) are read from .env.
+Dashboard settings (JABS_DASHBOARD_URL, JABS_AGENT_KEY) and email credentials (JABS_SMTP_USERNAME/JABS_SMTP_PASSWORD) are read from .env.
 Images are written to: ${BACKUP_BASE_DIR}/<node>/sd_image_<timestamp>.img.gz
 
 To restore a node from an image:
@@ -879,6 +933,10 @@ main() {
     "$DRY_RUN" && log_info "(dry-run mode — no files will be written)"
     log_info "========================================================"
 
+    if "$JABS_SECRETS_IN_CONF"; then
+        log_warn "dns_backup.conf sets JABS_DASHBOARD_URL/JABS_AGENT_KEY; they are ignored. Move them to ${ENV_FILE}"
+    fi
+
     preflight_checks
 
     # ── JABS — bare heartbeat ──────────────────────────────────────────────
@@ -888,6 +946,7 @@ main() {
     # reports this script's crontab schedule for the dashboard's "Next
     # Event" column.
     jabs_event --message "dns_backup run started" --job-name "${JOB_NAME}" --cron-schedule "${JOB_CRON}"
+    jabs_jobs
 
     # One ID shared by both DNS1/DNS2 nodes imaged in this invocation,
     # distinct from each node's own run_id — lets the dashboard group both
