@@ -7,7 +7,7 @@ Each Raspberry Pi4 runs keepalived, technitium, and caddy. All clients on the LA
 ## Requirements
 
 - A workstation with `bash`, `ssh` and `python3`, with the NAS mounted
-- Optional: a JABS dashboard (`dashboardv2`) to report to. 0.4.0 or newer shows the job's schedule, source and destination on the Agents page; an older one still gets the run events
+- Optional: a JABS dashboard (`dashboardv2`) to report to; it must be 0.5.0 or newer (the script talks to its `/api/v2/` endpoints and identifies the job by id)
 - Two Raspberry Pi nodes reachable over SSH
 
 **1. SSH key authentication** (required — the script uses `BatchMode=yes` and will not prompt for passwords):
@@ -75,7 +75,8 @@ That runs it every Tuesday at 01:00. Cron does the scheduling; the script only r
 | `JABS_AGENT_KEY` | (unset) | In `.env`: API key for this agent, shown once when you register it on the dashboard. |
 | `JABS_TIMEOUT` | `10` | Per-request timeout (seconds) for calls to the JABS dashboard. |
 | `JABS_HOSTNAME` | this machine's hostname | Machine name reported to the dashboard, shown beside the job. |
-| `JOB_NAME` | `DNS Backup` | The job's name on the dashboard; both nodes are targets of it. |
+| `JOB_NAME` | `DNS Backup` | The job's display name on the dashboard; both nodes are targets of it. |
+| `JOB_ID` | the value of `JOB_NAME` | The job's identity on the dashboard (its history is kept under it). Renaming `JOB_NAME` alone starts a new history; to keep the old one, set `JOB_ID` to the old name before renaming, and never change it afterwards. |
 | `JOB_CRON` | (unset) | The cron expression of your crontab entry, shown as the job's schedule. Advisory: the script cannot see the crontab. |
 | `EMAIL_SMTP_SERVER` | (unset) | SMTP server for failure alert emails. Email is disabled unless this and `EMAIL_TO_ADDRS` are set. See [Email alerts](#email-alerts). |
 | `EMAIL_SMTP_PORT` | `587` | SMTP port. |
@@ -141,7 +142,7 @@ image files they document.
 monitored job, via `jabs_client.py` (a small stdlib-only Python HTTP client
 — no `pip install` needed, requires `python3`).
 
-Register this agent on the dashboard, on the dashboard host (dashboard 0.4.0 or newer; it prints the key once):
+Register this agent on the dashboard, on the dashboard host (dashboard 0.5.0 or newer; it prints the key once):
 
 ```bash
 .venv/bin/python -m app agent add DNS --host <this workstation>
@@ -160,10 +161,11 @@ JABS_AGENT_KEY="..."
 The key is handed to `jabs_client.py` in its environment, never on a command line. Every request is authenticated by that key alone (sent as the `X-API-Key` header) and carries this machine's name (`JABS_HOSTNAME`). A rejected key or an unreachable dashboard is logged once per run as a `WARN`.
 
 **How nodes map to JABS jobs:** the whole run is one job (`JOB_NAME`, default
-`DNS Backup`) and each node is one of its targets, `DNS1` and `DNS2`. Each
-node keeps the same `target_id` on every run, rather than a new dated ID per
-run, so the dashboard shows one target per node instead of a new one on every
-image. Each run starts by reporting the job to the dashboard (`/api/v2/jobs`):
+`DNS Backup`, identified on the dashboard by `JOB_ID`) and each node is one of
+its targets, `DNS1` and `DNS2`. Each node keeps the same `target_id` on every
+run, rather than a new dated ID per run, so the dashboard shows one target per
+node instead of a new one on every image. Each run starts by reporting the job
+to the dashboard (`/api/v2/jobs`):
 its schedule (`JOB_CRON`, shown as enabled when set), and for each node the
 source (`<host>:<SD_DEVICE>`) and the destination (`<BACKUP_BASE_DIR>/<host>/`).
 The Agents page lists these in the agent's Configuration section.
@@ -181,8 +183,8 @@ Each node's run sends:
   `backup_complete` event with `status=stopped` from the `EXIT` trap — the
   job is finalized (not left "running") but distinct from success/failure.
 
-A bare heartbeat (host online + agent version, no job) is also sent once at
-the very start of each run.
+A bare heartbeat (`/api/v2/heartbeat`: host online + agent version, no job) is also sent at
+the very start of each run and between and after the nodes.
 
 **Retention:** this agent has no API to tell the dashboard when to purge its
 job records. The dashboard deletes runs older than its own `retention.runs_days`

@@ -125,6 +125,13 @@ JABS_AGENT_VERSION="${SCRIPT_VERSION}"
 # reports its own host as the job target (target_id/target_label).
 : "${JOB_NAME:=DNS Backup}"
 
+# The job's identity on the dashboard (and the one history it keeps). JOB_NAME
+# is only the display label, but this script has no other place to keep an id,
+# so JOB_ID defaults to JOB_NAME: renaming the job then starts a new history.
+# To rename it without losing history, set JOB_ID once to the old name (or any
+# unique text) before changing JOB_NAME, and never change JOB_ID afterwards.
+: "${JOB_ID:=${JOB_NAME}}"
+
 # Optional: cron expression matching this script's crontab entry, reported
 # to the dashboard for the "Next Event" column. Purely advisory — this
 # script still only runs whenever cron actually invokes it.
@@ -481,8 +488,8 @@ _jabs_call() {
 # API can be exercised without a real imaging run (the --message is tagged
 # "[DRY RUN]" so it's obvious on the dashboard). Any failure (bad response,
 # network error, missing python3) is logged as a warning and never aborts the
-# calling backup. Extra args are passed straight through to jabs_client.py —
-# see its --help for the full list of event fields.
+# calling backup. The job's id (JOB_ID) is added here; callers pass the
+# target (--target-id) and every other field, see jabs_client.py --help.
 jabs_event() {
     jabs_enabled || return 0
 
@@ -497,31 +504,39 @@ jabs_event() {
         done
     fi
 
-    _jabs_call event --version "${JABS_AGENT_VERSION}" --agent-type "DNS Backup" "${args[@]}"
+    _jabs_call event --version "${JABS_AGENT_VERSION}" --agent-type "DNS Backup" --job-id "${JOB_ID}" "${args[@]}"
+    return 0
+}
+
+# jabs_heartbeat  →  "the script is alive" (POST /api/v2/heartbeat): version, type and host only, no job.
+jabs_heartbeat() {
+    jabs_enabled || return 0
+    _jabs_call heartbeat --version "${JABS_AGENT_VERSION}" --agent-type "DNS Backup"
     return 0
 }
 
 # jabs_jobs  →  tells the dashboard what this job copies and when cron runs it, for the Agents page (POST
 # /api/v2/jobs). The schedule is JOB_CRON: the script cannot see the crontab, so a set JOB_CRON counts as enabled.
+# Each node is a target: id and label are DNS1/DNS2, the same as on its events.
 jabs_jobs() {
     jabs_enabled || return 0
-    local args=(--job-name "${JOB_NAME}"
-        --target DNS1 "${DNS1_HOST}:${SD_DEVICE}" "${BACKUP_BASE_DIR}/${DNS1_HOST}/"
-        --target DNS2 "${DNS2_HOST}:${SD_DEVICE}" "${BACKUP_BASE_DIR}/${DNS2_HOST}/")
+    local args=(--job-id "${JOB_ID}" --job-name "${JOB_NAME}"
+        --target DNS1 DNS1 "${DNS1_HOST}:${SD_DEVICE}" "${BACKUP_BASE_DIR}/${DNS1_HOST}/"
+        --target DNS2 DNS2 "${DNS2_HOST}:${SD_DEVICE}" "${BACKUP_BASE_DIR}/${DNS2_HOST}/")
     [[ -n "${JOB_CRON}" ]] && args+=(--cron "${JOB_CRON}")
     _jabs_call jobs "${args[@]}"
     return 0
 }
 
 # jabs_purge --target-id ID --external-id ID1 [--external-id ID2 ...] [--message M]
-# Thin wrapper around jabs_client.py's `purge` subcommand. Fire-and-forget,
+# Thin wrapper around jabs_client.py's `purge` subcommand (the job's id is added). Fire-and-forget,
 # same semantics as jabs_event (no-op when JABS is disabled, failures logged
 # as warnings and never abort the caller). Call right after deleting local
 # artifact(s) previously reported via --external-id on a backup_complete event.
 jabs_purge() {
     jabs_enabled || return 0
 
-    _jabs_call purge "$@"
+    _jabs_call purge --job-id "${JOB_ID}" "$@"
     return 0
 }
 
@@ -754,8 +769,10 @@ cleanup_old_images() {
 
     log_info "--- Cleanup: removing images older than ${IMAGE_RETENTION_DAYS} days ---"
 
-    local host removed=0
-    for host in "$DNS1_HOST" "$DNS2_HOST"; do
+    local host node_name entry removed=0
+    for entry in "${DNS1_HOST}:DNS1" "${DNS2_HOST}:DNS2"; do
+        host="${entry%:*}"
+        node_name="${entry##*:}"
         local dir="${BACKUP_BASE_DIR}/${host}"
         [[ -d "$dir" ]] || continue
 
@@ -777,7 +794,8 @@ cleanup_old_images() {
                      -mtime "+${IMAGE_RETENTION_DAYS}" -print0 2>/dev/null)
 
         if (( ${#purged_names[@]} > 0 )); then
-            local -a purge_args=(--target-id "${host}")
+            # The target is the node (DNS1/DNS2), the same id its events carry.
+            local -a purge_args=(--target-id "${node_name}")
             local name
             for name in "${purged_names[@]}"; do
                 purge_args+=(--external-id "${name}")
@@ -940,12 +958,11 @@ main() {
     preflight_checks
 
     # ── JABS — bare heartbeat ──────────────────────────────────────────────
-    # No event_type/target_id → server just records host online + version,
-    # without touching any backup job. Sent once per run regardless of
-    # whether either node ends up imaging successfully. JOB_CRON (if set)
-    # reports this script's crontab schedule for the dashboard's "Next
-    # Event" column.
-    jabs_event --message "dns_backup run started" --job-name "${JOB_NAME}" --cron-schedule "${JOB_CRON}"
+    # No job: the dashboard just records that this agent is alive, with its
+    # version and host. Sent once per run regardless of whether either node
+    # ends up imaging successfully. JOB_CRON (if set) is reported by
+    # jabs_jobs below for the dashboard's "Next run" column.
+    jabs_heartbeat
     jabs_jobs
 
     # One ID shared by both DNS1/DNS2 nodes imaged in this invocation,
@@ -962,7 +979,7 @@ main() {
         _alert_node_failure "$DNS1_HOST" "DNS1"
     fi
 
-    jabs_event --message "${DNS1_HOST} finished — starting ${DNS2_HOST}"
+    jabs_heartbeat
 
     if image_node "$DNS2_HOST" "DNS2"; then
         log_info "Node ${DNS2_HOST}: image complete"
@@ -974,7 +991,7 @@ main() {
 
     cleanup_old_images
 
-    jabs_event --message "dns_backup run finished (${ERRORS} failure(s))"
+    jabs_heartbeat
 
     log_info "========================================================"
     if (( ERRORS == 0 )); then

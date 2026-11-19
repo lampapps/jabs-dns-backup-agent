@@ -63,49 +63,87 @@ class ClientTests(unittest.TestCase):
         self.stub = StubDashboard()
         self.addCleanup(self.stub.close)
 
-    def test_jobs_report_has_the_schedule_targets_and_hostname(self):
-        run = run_client(self.stub.url, "jobs", "--hostname", "workstation", "--job-name", "DNS Backup",
-                         "--cron", "0 1 * * 2",
-                         "--target", "DNS1", "10.0.0.2:/dev/mmcblk0", "/nas/backups/10.0.0.2/",
-                         "--target", "DNS2", "10.0.0.3:/dev/mmcblk0", "/nas/backups/10.0.0.3/")
+    def test_jobs_report_has_the_ids_schedule_targets_and_hostname(self):
+        run = run_client(self.stub.url, "jobs", "--hostname", "workstation", "--job-id", "dns-backup",
+                         "--job-name", "DNS Backup", "--cron", "0 1 * * 2",
+                         "--target", "DNS1", "DNS1", "10.0.0.2:/dev/mmcblk0", "/nas/backups/10.0.0.2/",
+                         "--target", "DNS2", "DNS2", "10.0.0.3:/dev/mmcblk0", "/nas/backups/10.0.0.3/")
         self.assertEqual(run.returncode, 0)
         (request,) = self.stub.requests
         self.assertEqual((request["path"], request["key"]), ("/api/v2/jobs", KEY))
         self.assertEqual(request["json"], {"hostname": "workstation", "jobs": [{
-            "job_name": "DNS Backup", "schedules": [{"cron": "0 1 * * 2", "enabled": True}],
+            "job_id": "dns-backup", "job_name": "DNS Backup",
+            "schedules": [{"cron": "0 1 * * 2", "enabled": True}],
             "targets": [
-                {"name": "DNS1", "source": "10.0.0.2:/dev/mmcblk0", "destination": "/nas/backups/10.0.0.2/"},
-                {"name": "DNS2", "source": "10.0.0.3:/dev/mmcblk0", "destination": "/nas/backups/10.0.0.3/"}]}]})
+                {"target_id": "DNS1", "target_label": "DNS1", "source": "10.0.0.2:/dev/mmcblk0",
+                 "destination": "/nas/backups/10.0.0.2/"},
+                {"target_id": "DNS2", "target_label": "DNS2", "source": "10.0.0.3:/dev/mmcblk0",
+                 "destination": "/nas/backups/10.0.0.3/"}]}]})
 
     def test_without_a_cron_the_job_has_no_schedules(self):
-        run_client(self.stub.url, "jobs", "--job-name", "J", "--target", "N", "s", "d")
+        run_client(self.stub.url, "jobs", "--job-id", "J", "--job-name", "J", "--target", "N", "N", "s", "d")
         job = self.stub.requests[0]["json"]["jobs"][0]
         self.assertEqual(job["schedules"], [])
         self.assertNotIn("hostname", self.stub.requests[0]["json"])
 
+    def test_the_heartbeat_has_the_version_type_and_host_only(self):
+        run_client(self.stub.url, "heartbeat", "--version", "0.5.0", "--agent-type", "DNS Backup",
+                   "--hostname", "workstation")
+        run_client(self.stub.url, "heartbeat")
+        first, second = self.stub.requests
+        self.assertEqual(first["path"], "/api/v2/heartbeat")
+        self.assertEqual(first["json"], {"version": "0.5.0", "agent_type": "DNS Backup", "hostname": "workstation"})
+        self.assertEqual(second["json"], {})
+
+    def test_events_go_to_the_v2_endpoint_with_both_ids(self):
+        run_client(self.stub.url, "event", "--job-id", "dns-backup", "--target-id", "DNS1", "--job-name", "DNS Backup",
+                   "--target-label", "DNS1", "--event-type", "heartbeat", "--message", "hi", "--run-id", "r1")
+        (request,) = self.stub.requests
+        self.assertEqual(request["path"], "/api/v2/events")
+        self.assertEqual(request["json"], {"job_id": "dns-backup", "target_id": "DNS1", "job_name": "DNS Backup",
+                                           "target_label": "DNS1", "event_type": "heartbeat", "message": "hi",
+                                           "run_id": "r1"})
+
+    def test_an_event_without_both_ids_is_not_sent(self):
+        run = run_client(self.stub.url, "event", "--message", "a")
+        run_client(self.stub.url, "event", "--job-id", "J", "--message", "b")
+        run_client(self.stub.url, "event", "--target-id", "T", "--message", "c")
+        self.assertEqual(run.returncode, 0)
+        self.assertIn("needs --job-id and --target-id", run.stderr)
+        self.assertEqual(self.stub.requests, [])
+
+    def test_purge_names_the_job_and_target(self):
+        run_client(self.stub.url, "purge", "--job-id", "dns-backup", "--target-id", "DNS1", "--external-id", "a.img.gz",
+                   "--external-id", "b.img.gz", "--message", "old")
+        (request,) = self.stub.requests
+        self.assertEqual(request["path"], "/api/v2/purge")
+        self.assertEqual(request["json"], {"job_id": "dns-backup", "target_id": "DNS1",
+                                           "external_ids": ["a.img.gz", "b.img.gz"], "message": "old"})
+
     def test_events_carry_the_hostname_only_when_given(self):
-        run_client(self.stub.url, "event", "--message", "a", "--hostname", "workstation")
-        run_client(self.stub.url, "event", "--message", "b")
+        ids = ("--job-id", "J", "--target-id", "T")
+        run_client(self.stub.url, "event", *ids, "--message", "a", "--hostname", "workstation")
+        run_client(self.stub.url, "event", *ids, "--message", "b")
         self.assertEqual(self.stub.requests[0]["json"]["hostname"], "workstation")
         self.assertNotIn("hostname", self.stub.requests[1]["json"])
 
     def test_an_old_dashboard_without_the_endpoint_is_a_note_not_an_error(self):
         stub = StubDashboard(status=404)
         self.addCleanup(stub.close)
-        run = run_client(stub.url, "jobs", "--job-name", "J", "--target", "N", "s", "d")
+        run = run_client(stub.url, "jobs", "--job-id", "J", "--job-name", "J", "--target", "N", "N", "s", "d")
         self.assertEqual(run.returncode, 0)
-        self.assertIn("0.4.0", run.stdout)
+        self.assertIn("0.5.0", run.stdout)
         self.assertNotIn("jabs_client: HTTP", run.stderr)
 
     def test_a_rejected_key_is_reported_on_stderr_and_still_exits_zero(self):
         stub = StubDashboard(status=403)
         self.addCleanup(stub.close)
-        run = run_client(stub.url, "event", "--message", "x")
+        run = run_client(stub.url, "event", "--job-id", "J", "--target-id", "T", "--message", "x")
         self.assertEqual(run.returncode, 0)
         self.assertIn("jabs_client: HTTP 403", run.stderr)
 
     def test_an_unreachable_dashboard_never_fails_the_caller(self):
-        run = run_client("http://127.0.0.1:9", "jobs", "--job-name", "J", "--timeout", "1")
+        run = run_client("http://127.0.0.1:9", "jobs", "--job-id", "J", "--job-name", "J", "--timeout", "1")
         self.assertEqual(run.returncode, 0)
         self.assertIn("request failed", run.stderr)
 
@@ -148,7 +186,7 @@ class DotenvTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("bash"), "bash not available")
 class WrapperTests(unittest.TestCase):
-    """jabs_event/jabs_jobs/jabs_purge run in bash with a fake python3 that records how it was called."""
+    """jabs_event/jabs_heartbeat/jabs_jobs/jabs_purge run in bash with a fake python3 that records how it was called."""
 
     FAKE = '#!/bin/bash\n{ printf "ARGS"; printf " <%s>" "$@"; printf "\\nKEY=%s\\n" "${JABS_AGENT_KEY:-}"; } >> "$CAPTURE"\n'
 
@@ -159,11 +197,11 @@ class WrapperTests(unittest.TestCase):
                 handle.write(self.FAKE + (f'echo "{fake_output}"\n' if fake_output else ""))
             os.chmod(fake, 0o755)
             capture, log = os.path.join(tmp, "capture"), os.path.join(tmp, "log")
-            functions = "\n".join(_function(n) for n in ("jabs_enabled", "_jabs_call", "jabs_event", "jabs_jobs",
-                                                          "jabs_purge"))
+            functions = "\n".join(_function(n) for n in ("jabs_enabled", "_jabs_call", "jabs_event", "jabs_heartbeat",
+                                                          "jabs_jobs", "jabs_purge"))
             script = f"""set -uo pipefail
 DRY_RUN=false; JABS_DASHBOARD_URL=http://dash:5002; JABS_AGENT_KEY={KEY}; JABS_AGENT_VERSION=1.2.3
-JABS_TIMEOUT=5; JABS_HOSTNAME=workstation; JABS_CLIENT=/x/jabs_client.py; JOB_NAME="DNS Backup"
+JABS_TIMEOUT=5; JABS_HOSTNAME=workstation; JABS_CLIENT=/x/jabs_client.py; JOB_NAME="DNS Backup"; JOB_ID="dns-backup"
 DNS1_HOST=d1; DNS2_HOST=d2; SD_DEVICE=/dev/mmcblk0; BACKUP_BASE_DIR=/nas/b; JOB_CRON="0 1 * * 2"
 _JABS_WARNED=false
 log_warn() {{ echo "WARN: $*" >> "$LOG"; }}
@@ -176,29 +214,53 @@ log_warn() {{ echo "WARN: $*" >> "$LOG"; }}
             return read(capture), read(log)
 
     def test_the_key_is_in_the_environment_and_never_in_the_arguments(self):
-        captured, _ = self.run_calls('jabs_event --message hi --job-name J\njabs_jobs\njabs_purge --target-id T --external-id x')
+        captured, _ = self.run_calls('jabs_event --message hi --target-id T\njabs_heartbeat\njabs_jobs\n'
+                                     'jabs_purge --target-id T --external-id x')
         calls = [line for line in captured.splitlines() if line.startswith("ARGS")]
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         self.assertFalse(any(KEY in line for line in calls))
-        self.assertEqual(captured.count(f"KEY={KEY}"), 3)
+        self.assertEqual(captured.count(f"KEY={KEY}"), 4)
 
-    def test_events_and_jobs_carry_the_hostname_but_purge_does_not(self):
-        captured, _ = self.run_calls('jabs_event --message hi\njabs_jobs\njabs_purge --target-id T --external-id x')
-        event, jobs, purge = [line for line in captured.splitlines() if line.startswith("ARGS")]
+    def test_events_heartbeats_and_jobs_carry_the_hostname_but_purge_does_not(self):
+        captured, _ = self.run_calls('jabs_event --message hi --target-id T\njabs_heartbeat\njabs_jobs\n'
+                                     'jabs_purge --target-id T --external-id x')
+        event, heartbeat, jobs, purge = [line for line in captured.splitlines() if line.startswith("ARGS")]
         self.assertIn("<event>", event)
         self.assertIn("<--hostname> <workstation>", event)
         self.assertIn("<--agent-type> <DNS Backup>", event)
+        self.assertIn("<heartbeat>", heartbeat)
+        self.assertIn("<--hostname> <workstation>", heartbeat)
+        self.assertIn("<--version> <1.2.3>", heartbeat)
+        self.assertNotIn("--job-id", heartbeat)
         self.assertIn("<jobs>", jobs)
         self.assertIn("<--hostname> <workstation>", jobs)
         self.assertIn("<purge>", purge)
         self.assertNotIn("--hostname", purge)
 
-    def test_the_jobs_call_lists_both_nodes_and_the_cron(self):
+    def test_events_and_purges_carry_the_job_id(self):
+        captured, _ = self.run_calls('jabs_event --message hi --target-id T\njabs_purge --target-id T --external-id x')
+        event, purge = [line for line in captured.splitlines() if line.startswith("ARGS")]
+        self.assertIn("<--job-id> <dns-backup>", event)
+        self.assertIn("<--job-id> <dns-backup>", purge)
+
+    def test_the_job_id_defaults_to_the_job_name_and_can_be_set_apart(self):
+        job_id = subprocess.run(
+            ["bash", "-c", 'JOB_NAME="Weekly DNS"; : "${JOB_ID:=${JOB_NAME}}"; echo "$JOB_ID"'],
+            capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(job_id, "Weekly DNS")
+        kept = subprocess.run(
+            ["bash", "-c", 'JOB_NAME="Renamed"; JOB_ID="DNS Backup"; : "${JOB_ID:=${JOB_NAME}}"; echo "$JOB_ID"'],
+            capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(kept, "DNS Backup")
+        text = open(SCRIPT, encoding="utf-8").read()
+        self.assertIn(': "${JOB_ID:=${JOB_NAME}}"', text)
+
+    def test_the_jobs_call_lists_both_nodes_by_id_and_the_cron(self):
         captured, _ = self.run_calls("jabs_jobs")
         line = next(line for line in captured.splitlines() if line.startswith("ARGS"))
-        self.assertIn("<--job-name> <DNS Backup>", line)
-        self.assertIn("<--target> <DNS1> <d1:/dev/mmcblk0> </nas/b/d1/>", line)
-        self.assertIn("<--target> <DNS2> <d2:/dev/mmcblk0> </nas/b/d2/>", line)
+        self.assertIn("<--job-id> <dns-backup> <--job-name> <DNS Backup>", line)
+        self.assertIn("<--target> <DNS1> <DNS1> <d1:/dev/mmcblk0> </nas/b/d1/>", line)
+        self.assertIn("<--target> <DNS2> <DNS2> <d2:/dev/mmcblk0> </nas/b/d2/>", line)
         self.assertIn("<--cron> <0 1 * * 2>", line)
 
     def test_without_a_cron_none_is_sent(self):
@@ -206,21 +268,21 @@ log_warn() {{ echo "WARN: $*" >> "$LOG"; }}
         self.assertNotIn("--cron", captured)
 
     def test_a_dry_run_tags_the_message(self):
-        captured, _ = self.run_calls("DRY_RUN=true\njabs_event --message hi")
+        captured, _ = self.run_calls("DRY_RUN=true\njabs_event --message hi --target-id T")
         self.assertIn("<--message> <[DRY RUN] hi>", captured)
 
     def test_nothing_is_sent_without_a_dashboard_url(self):
-        captured, _ = self.run_calls('JABS_DASHBOARD_URL=""\njabs_event --message hi\njabs_jobs\njabs_purge --target-id T')
+        captured, _ = self.run_calls('JABS_DASHBOARD_URL=""\njabs_event --message hi\njabs_heartbeat\njabs_jobs\njabs_purge --target-id T')
         self.assertEqual(captured, "")
 
     def test_a_rejected_request_is_logged_once_per_run(self):
-        _, log = self.run_calls("jabs_event --message a\njabs_event --message b\njabs_jobs",
+        _, log = self.run_calls("jabs_event --message a --target-id T\njabs_event --message b --target-id T\njabs_jobs",
                                 fake_output="jabs_client: HTTP 403: bad key")
         self.assertEqual(log.count("WARN: JABS"), 1)
         self.assertIn("HTTP 403", log)
 
     def test_a_good_response_logs_nothing(self):
-        _, log = self.run_calls("jabs_event --message a", fake_output="jabs_client: OK (201): {}")
+        _, log = self.run_calls("jabs_event --message a --target-id T", fake_output="jabs_client: OK (201): {}")
         self.assertEqual(log, "")
 
 

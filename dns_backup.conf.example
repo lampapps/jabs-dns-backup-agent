@@ -33,6 +33,14 @@ DNS2_HOST="10.10.1.3"
 # node is a target of it (DNS1, DNS2).
 JOB_NAME="DNS Backup"
 
+# The job's identity on the dashboard, and so the one history it keeps; JOB_NAME
+# is only the label. This script has nowhere else to keep an id, so when JOB_ID
+# is unset it is JOB_NAME, and renaming the job then starts a new history on
+# the dashboard. To rename the job and keep its history, set JOB_ID once to
+# the old name (or any unique text) BEFORE changing JOB_NAME, and never change
+# JOB_ID afterwards.
+#JOB_ID="DNS Backup"
+
 # Optional: cron expression matching this script's entry in the host's
 # crontab (e.g. "0 1 * * 2" for Tuesdays at 01:00). Shown on the dashboard as
 # the job's schedule, marked enabled. Advisory: the script cannot see the
