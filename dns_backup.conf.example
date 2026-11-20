@@ -39,7 +39,7 @@ JOB_NAME="DNS Backup"
 # the dashboard. To rename the job and keep its history, set JOB_ID once to
 # the old name (or any unique text) BEFORE changing JOB_NAME, and never change
 # JOB_ID afterwards.
-#JOB_ID="DNS Backup"
+# JOB_ID="DNS-Image"
 
 # Optional: cron expression matching this script's entry in the host's
 # crontab (e.g. "0 1 * * 2" for Tuesdays at 01:00). Shown on the dashboard as
