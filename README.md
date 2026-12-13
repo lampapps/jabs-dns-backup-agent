@@ -7,7 +7,7 @@ Each Raspberry Pi4 runs keepalived, technitium, and caddy. All clients on the LA
 ## Requirements
 
 - A workstation with `bash`, `ssh` and `python3`, with the NAS mounted
-- Optional: a JABS dashboard (`dashboardv2`) to report to; it must be 0.5.0 or newer (the script talks to its `/api/v2/` endpoints and identifies the job by id)
+- Optional: a JABS dashboard (`jabs_dashboard`) to report to; works with dashboard 1.x (the script talks to its `/api/v2/` endpoints, identifies the job by id and sends a `run_id` on every event)
 - Two Raspberry Pi nodes reachable over SSH
 
 **1. SSH key authentication** (required — the script uses `BatchMode=yes` and will not prompt for passwords):
@@ -71,12 +71,13 @@ That runs it every Tuesday at 01:00. Cron does the scheduling; the script only r
 | `NAS_MOUNT` | `/mnt/nas-unas` | NAS mount point on the workstation |
 | `BACKUP_BASE_DIR` | `/mnt/nas-unas/backups` | Root directory for image output |
 | `IMAGE_RETENTION_DAYS` | `90` | Days to keep old `.img.gz` files (0 = keep forever) |
-| `JABS_DASHBOARD_URL` | (unset) | In `.env` (a value in the conf is ignored): JABS dashboard base URL, e.g. `http://jabs-server:5002`. Set to enable reporting; leave unset/empty to disable. |
+| `JABS_DASHBOARD_URL` | (unset) | In `.env` (a value in the conf is ignored): JABS dashboard base URL, e.g. `https://jabs-server:5002`. Set to enable reporting; leave unset/empty to disable. A plain `http://` URL is refused unless the host is loopback or `JABS_ALLOW_INSECURE=1`. |
+| `JABS_ALLOW_INSECURE` | (unset) | In `.env`: set to `1` to allow a plain `http://` dashboard URL on a trusted network. |
 | `JABS_AGENT_KEY` | (unset) | In `.env`: API key for this agent, shown once when you register it on the dashboard. |
 | `JABS_TIMEOUT` | `10` | Per-request timeout (seconds) for calls to the JABS dashboard. |
 | `JABS_HOSTNAME` | this machine's hostname | Machine name reported to the dashboard, shown beside the job. |
 | `JOB_NAME` | `DNS Backup` | The job's display name on the dashboard; both nodes are targets of it. |
-| `JOB_ID` | the value of `JOB_NAME` | The job's identity on the dashboard (its history is kept under it). Renaming `JOB_NAME` alone starts a new history; to keep the old one, set `JOB_ID` to the old name before renaming, and never change it afterwards. |
+| `JOB_ID` | a UUID generated on the first run and kept in `state/job_id` | The job's identity on the dashboard (its history is kept under it). Leave it unset; `JOB_NAME` can be renamed freely. Set it only to override the generated id (for example to keep an existing job's history), and never change it afterwards. |
 | `JOB_CRON` | (unset) | The cron expression of your crontab entry, shown as the job's schedule. Advisory: the script cannot see the crontab. |
 | `EMAIL_SMTP_SERVER` | (unset) | SMTP server for failure alert emails. Email is disabled unless this and `EMAIL_TO_ADDRS` are set. See [Email alerts](#email-alerts). |
 | `EMAIL_SMTP_PORT` | `587` | SMTP port. |
@@ -111,12 +112,13 @@ Replace `/dev/sdX` with the actual device of the new card. The restored card is 
 ## How it works
 
 For each node in turn:
+
 1. Stop services — `keepalived` is stopped first, immediately handing the virtual IP to the peer node. DNS clients see zero downtime.
 2. Wait briefly for the peer to claim the VIP.
 3. Stream the SD card over SSH (`dd | gzip`) directly into a `.img.gz` file on the NAS.
 4. Restart services in reverse order; wait for the node to fully rejoin before touching the peer.
 
-An `EXIT` trap ensures services are restarted even if the script is interrupted.
+An `EXIT` trap ensures services are restarted even if the script is interrupted. If stopping a service fails, the node is not imaged: whatever was already stopped is restarted and the node is reported as failed. Each image is written under `umask 077` to a temporary file and then renamed, so it is never group- or world-readable. Old images are removed per node, and only the ones actually deleted are reported to the dashboard as purged.
 
 ### File layout
 
@@ -142,7 +144,7 @@ image files they document.
 monitored job, via `jabs_client.py` (a small stdlib-only Python HTTP client
 — no `pip install` needed, requires `python3`).
 
-Register this agent on the dashboard, on the dashboard host (dashboard 0.5.0 or newer; it prints the key once):
+Register this agent on the dashboard, on the dashboard host (dashboard 1.x; it prints the key once):
 
 ```bash
 .venv/bin/python -m app agent add DNS --host <this workstation>
@@ -154,14 +156,14 @@ The second command matters. The dashboard marks an agent down, and emails an off
 Then put the URL and the key in `.env` (they are secrets, and a value left in `dns_backup.conf` is ignored with a warning):
 
 ```bash
-JABS_DASHBOARD_URL="http://<server-ip>:5002"
+JABS_DASHBOARD_URL="https://<server>:5002"
 JABS_AGENT_KEY="..."
 ```
 
-The key is handed to `jabs_client.py` in its environment, never on a command line. Every request is authenticated by that key alone (sent as the `X-API-Key` header) and carries this machine's name (`JABS_HOSTNAME`). A rejected key or an unreachable dashboard is logged once per run as a `WARN`.
+`jabs_client.py` refuses a plain `http://` URL unless the host is loopback or `JABS_ALLOW_INSECURE=1` is set in `.env`, and it never follows redirects, so the key cannot be forwarded to another address; either problem is logged and never stops the imaging run. The key is handed to `jabs_client.py` in its environment, never on a command line. Every request is authenticated by that key alone (sent as the `X-API-Key` header) and carries this machine's name (`JABS_HOSTNAME`). A rejected key or an unreachable dashboard is logged once per run as a `WARN`.
 
 **How nodes map to JABS jobs:** the whole run is one job (`JOB_NAME`, default
-`DNS Backup`, identified on the dashboard by `JOB_ID`) and each node is one of
+`DNS Backup`, identified on the dashboard by `JOB_ID`, the UUID in `state/job_id`) and each node is one of
 its targets, `DNS1` and `DNS2`. Each node keeps the same `target_id` on every
 run, rather than a new dated ID per run, so the dashboard shows one target per
 node instead of a new one on every image. Each run starts by reporting the job
@@ -215,6 +217,8 @@ requires `python3`). An email is sent when:
   services first, and the email says whether that worked),
 - optionally, when both nodes complete cleanly (`EMAIL_NOTIFY_ON_SUCCESS=true`).
 
+`emailer.py` refuses to log in to SMTP when `EMAIL_USE_TLS` is off: the alert is not sent and the reason is logged.
+
 Settings in `dns_backup.conf` (email stays off until both server and
 recipients are set):
 
@@ -239,6 +243,24 @@ cp .env.example .env && chmod 600 .env
 During `--dry-run`, failure emails are still sent with a `[DRY RUN]` subject
 prefix so the setup can be exercised. A send failure is logged as a warning
 and never fails or aborts the imaging run.
+
+## Logs and troubleshooting
+
+- Each run writes `logs/sd_image_backup_<timestamp>.log` next to the script (stdout shows the same lines).
+- `Cannot save the job id` means `state/` is not writable: dashboard reporting is off for that run. Fix the permissions, or set `JOB_ID` in `dns_backup.conf`.
+- `refusing to send the API key over plain http` means `JABS_DASHBOARD_URL` is `http://` to a non-loopback host: use `https://`, or set `JABS_ALLOW_INSECURE=1` in `.env`.
+- `HTTP 3xx (redirects are not followed)`: point `JABS_DASHBOARD_URL` at the final URL.
+- `Could not stop ... on <host>`: the node was not imaged and its services were restarted; check `sudo systemctl stop` works over SSH.
+- `Refusing SMTP login without TLS`: set `EMAIL_USE_TLS=true`.
+
+## Security
+
+- The agent runs as the dedicated `jabs` account. `dns_backup.conf` is sourced as shell code, so the script warns when it or `.env` is group- or world-writable (and `.env` when group- or world-readable), and refuses to source a conf that is not owned by the current user or is group- or world-writable. Keep both at mode 600.
+- Secrets (dashboard key, SMTP login) live only in `.env`, which is parsed and never sourced. The key reaches `jabs_client.py` through its environment, never a command line.
+- The API key goes only to an `https://` dashboard (or loopback), and redirects are never followed.
+- Images contain the whole SD card; they are created under `umask 077` and end up mode 600.
+- `state/job_id` (mode 600) holds only the job's identifier, not a secret.
+- The nodes need passwordless sudo for `dd` and `systemctl` only.
 
 ## Development
 

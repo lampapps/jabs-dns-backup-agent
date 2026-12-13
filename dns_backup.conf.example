@@ -34,12 +34,11 @@ DNS2_HOST="10.10.1.3"
 JOB_NAME="DNS Backup"
 
 # The job's identity on the dashboard, and so the one history it keeps; JOB_NAME
-# is only the label. This script has nowhere else to keep an id, so when JOB_ID
-# is unset it is JOB_NAME, and renaming the job then starts a new history on
-# the dashboard. To rename the job and keep its history, set JOB_ID once to
-# the old name (or any unique text) BEFORE changing JOB_NAME, and never change
-# JOB_ID afterwards.
-# JOB_ID="DNS-Image"
+# is only the label and can be renamed freely. Leave JOB_ID unset: a UUID is
+# generated on the first run and kept in state/job_id (mode 600, gitignored).
+# Set JOB_ID only to override it, e.g. to keep the history of an existing job,
+# and never change it afterwards.
+# JOB_ID="..."
 
 # Optional: cron expression matching this script's entry in the host's
 # crontab (e.g. "0 1 * * 2" for Tuesdays at 01:00). Shown on the dashboard as

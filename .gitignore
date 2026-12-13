@@ -4,6 +4,7 @@ dns_backup.conf
 # Runtime state
 logs/*
 !logs/.gitkeep
+state/
 
 # Python
 __pycache__/

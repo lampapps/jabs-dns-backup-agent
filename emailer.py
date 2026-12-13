@@ -97,11 +97,15 @@ def send_email(subject, body, event_type="error", env_path=ENV_PATH):
     msg["From"] = username
     msg["To"] = ", ".join(to_addrs)
 
+    if not _is_true(os.environ.get("EMAIL_USE_TLS"), True):
+        print("Refusing SMTP login without TLS (EMAIL_USE_TLS is off): the password would cross the network in "
+              "clear text; email not sent", file=sys.stderr)
+        return 1
+
     try:
         server = smtplib.SMTP(server_host, port, timeout=SMTP_TIMEOUT)
         try:
-            if _is_true(os.environ.get("EMAIL_USE_TLS"), True):
-                server.starttls()
+            server.starttls()
             server.login(username, password)
             server.sendmail(username, to_addrs, msg.as_string())
         finally:

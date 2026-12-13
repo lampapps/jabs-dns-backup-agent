@@ -77,15 +77,66 @@ if ! [[ "$SCRIPT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 readonly SCRIPT_VERSION
 
+# ── Startup file-permission checks (run before dns_backup.conf is sourced, since sourcing runs its code) ──
+JABS_CLIENT="${SCRIPT_DIR}/jabs_client.py"
+readonly ENV_FILE="${SCRIPT_DIR}/.env"
+
+# _mode_bits_set FILE MASK  →  succeeds when FILE has any permission bit of the octal MASK (e.g. 022) set.
+_mode_bits_set() {
+    local mode
+    mode="$(stat -L -c '%a' "$1" 2>/dev/null)" || return 1
+    [[ "$mode" =~ ^[0-7]+$ ]] || return 1
+    (( (8#$mode & 8#$2) != 0 ))
+}
+
+# _owned_by_me FILE  →  succeeds when the current user owns FILE.
+_owned_by_me() {
+    [[ "$(stat -L -c '%u' "$1" 2>/dev/null)" == "$(id -u)" ]]
+}
+
+# Warnings found before logging exists; main() copies them into the log file.
+STARTUP_WARNINGS=()
+CONFIG_UNSAFE_REASON=""
+
+# startup_security_checks  →  warns (stderr, and later the log) about loose permissions on .env and the conf, and
+# sets CONFIG_UNSAFE_REASON when the conf must not be sourced (not ours, or writable by group/others).
+startup_security_checks() {
+    local msg
+    if [[ -f "$ENV_FILE" ]]; then
+        if _mode_bits_set "$ENV_FILE" 022; then
+            STARTUP_WARNINGS+=("${ENV_FILE} is group- or world-writable; run: chmod 600 ${ENV_FILE}")
+        fi
+        if _mode_bits_set "$ENV_FILE" 044; then
+            STARTUP_WARNINGS+=("${ENV_FILE} is group- or world-readable and holds secrets; run: chmod 600 ${ENV_FILE}")
+        fi
+    fi
+    if [[ -f "$CONFIG_FILE" ]]; then
+        if _mode_bits_set "$CONFIG_FILE" 022; then
+            STARTUP_WARNINGS+=("${CONFIG_FILE} is group- or world-writable; run: chmod 600 ${CONFIG_FILE}")
+            CONFIG_UNSAFE_REASON="it is group- or world-writable"
+        fi
+        if ! _owned_by_me "$CONFIG_FILE"; then
+            CONFIG_UNSAFE_REASON="it is not owned by the current user"
+        fi
+    fi
+    for msg in ${STARTUP_WARNINGS[@]+"${STARTUP_WARNINGS[@]}"}; do
+        echo "WARN: ${msg}" >&2
+    done
+}
+
+startup_security_checks
+
 if [[ -f "$CONFIG_FILE" ]]; then
+    if [[ -n "$CONFIG_UNSAFE_REASON" ]]; then
+        echo "ERROR: refusing to source ${CONFIG_FILE}: ${CONFIG_UNSAFE_REASON}" >&2
+        exit 1
+    fi
     # shellcheck source=/dev/null
     source "$CONFIG_FILE"
 fi
 
 # ── JABS agent monitoring — defaults, so a config from before this feature
 # existed still loads fine (JABS reporting simply stays disabled) ─────────
-JABS_CLIENT="${SCRIPT_DIR}/jabs_client.py"
-readonly ENV_FILE="${SCRIPT_DIR}/.env"
 
 # dotenv_get KEY  →  prints KEY's value from .env (an optional `export`, surrounding quotes removed;
 # the last one wins), or nothing. Parsed, never sourced, so .env cannot run code.
@@ -126,11 +177,10 @@ JABS_AGENT_VERSION="${SCRIPT_VERSION}"
 : "${JOB_NAME:=DNS Backup}"
 
 # The job's identity on the dashboard (and the one history it keeps). JOB_NAME
-# is only the display label, but this script has no other place to keep an id,
-# so JOB_ID defaults to JOB_NAME: renaming the job then starts a new history.
-# To rename it without losing history, set JOB_ID once to the old name (or any
-# unique text) before changing JOB_NAME, and never change JOB_ID afterwards.
-: "${JOB_ID:=${JOB_NAME}}"
+# is only the display label. Unless dns_backup.conf sets JOB_ID, a UUID is
+# generated on the first run and kept in state/job_id (see ensure_job_id).
+JOB_ID="${JOB_ID:-}"
+readonly JOB_ID_FILE="${SCRIPT_DIR}/state/job_id"
 
 # Optional: cron expression matching this script's crontab entry, reported
 # to the dashboard for the "Next Event" column. Purely advisory — this
@@ -185,6 +235,8 @@ _EXIT_ALERT_DONE=false
 # The EXIT trap uses this to restart services if the script is interrupted.
 _TRAP_NODE=""
 _TRAP_SERVICES_STOPPED=false
+# The services a stop was attempted for on that node (in stop order), so a partial stop restarts only those.
+_STOPPED_SERVICES=()
 
 # In-flight job tracking, set by image_node() around each node's imaging
 # run, cleared once that node's job is finalized. Lets the EXIT trap report
@@ -260,6 +312,14 @@ _ssh() {
     ssh -o ConnectTimeout=15 -o BatchMode=yes "${SSH_USER}@${host}" "$@"
 }
 
+# node_host NODE  →  prints the host of DNS1 or DNS2 (kept apart from the node id, so an IPv6 literal is safe).
+node_host() {
+    case "$1" in
+        DNS1) printf '%s' "${DNS1_HOST}" ;;
+        DNS2) printf '%s' "${DNS2_HOST}" ;;
+    esac
+}
+
 # -----------------------------------------------------------------------------
 # Service control
 # -----------------------------------------------------------------------------
@@ -274,28 +334,38 @@ stop_services() {
     fi
 
     log_info "Stopping services on ${host} (${STOP_SERVICES}) ..."
+    # Armed before the first stop so the EXIT trap restarts a half-stopped node too.
+    _TRAP_NODE="$host"
+    _TRAP_SERVICES_STOPPED=true
+    _STOPPED_SERVICES=()
     local svc
     for svc in "${svcs[@]}"; do
+        _STOPPED_SERVICES+=( "$svc" )
         if _ssh "$host" "sudo systemctl stop ${svc}" 2>/dev/null; then
             log_info "  Stopped: ${svc}"
         else
-            log_warn "  Could not stop ${svc} on ${host} (may not be running)"
+            log_error "  Could not stop ${svc} on ${host}"
+            _note_error "Could not stop ${svc} on ${host}; imaging aborted"
+            return 1
         fi
     done
-
-    _TRAP_NODE="$host"
-    _TRAP_SERVICES_STOPPED=true
 }
 
 start_services() {
     local host="$1"
-    # Restart in reverse stop order
-    read -ra svcs <<< "$STOP_SERVICES"
+    # Restart in reverse stop order: whatever a stop was attempted for, else the whole list
+    local svcs=()
+    if (( ${#_STOPPED_SERVICES[@]} > 0 )); then
+        svcs=( "${_STOPPED_SERVICES[@]}" )
+    else
+        read -ra svcs <<< "$STOP_SERVICES"
+    fi
     local reversed=()
     for (( i=${#svcs[@]}-1; i>=0; i-- )); do
         reversed+=( "${svcs[$i]}" )
     done
     local restart_list="${reversed[*]}"
+    _STOPPED_SERVICES=()
 
     if "$DRY_RUN"; then
         log_info "[DRY RUN] Would start on ${host}: ${restart_list}"
@@ -429,7 +499,7 @@ _alert_node_failure() {
 # JABS agent monitoring
 # -----------------------------------------------------------------------------
 # Reports each node's imaging run to a JABS dashboard's Agent Monitoring API
-# (see docs/AGENTS_API_GUIDE.md in the dashboardv2 repo). Disabled entirely
+# (see docs/AGENTS_API_GUIDE.md in the jabs_dashboard repo). Disabled entirely
 # when JABS_DASHBOARD_URL is empty.
 #
 # JOB_NAME (configurable via dns_backup.conf) is shared across both nodes
@@ -455,6 +525,25 @@ generate_uuid() {
     else
         python3 -c 'import uuid; print(uuid.uuid4())' 2>/dev/null || date +%s%N
     fi
+}
+
+# ensure_job_id  →  sets JOB_ID: the one from dns_backup.conf, else the UUID kept in state/job_id (created, mode 600,
+# on the first run). Fails when the id cannot be stored, since a new id every run would create a new job every run.
+ensure_job_id() {
+    [[ -n "${JOB_ID}" ]] && return 0
+    local saved="" new_id
+    [[ -r "${JOB_ID_FILE}" ]] && saved="$(tr -d '[:space:]' < "${JOB_ID_FILE}" 2>/dev/null || true)"
+    if [[ -n "$saved" ]]; then
+        JOB_ID="$saved"
+        return 0
+    fi
+    new_id="$(generate_uuid)"
+    if ( umask 077; mkdir -p "$(dirname "${JOB_ID_FILE}")" && printf '%s\n' "$new_id" > "${JOB_ID_FILE}" ) 2>/dev/null; then
+        JOB_ID="$new_id"
+        log_info "Generated this job's id and saved it in ${JOB_ID_FILE}"
+        return 0
+    fi
+    return 1
 }
 
 # _jabs_call SUBCOMMAND [args]...  →  runs jabs_client.py. Fire-and-forget: it never fails the caller. The
@@ -520,7 +609,7 @@ jabs_heartbeat() {
 # Each node is a target: id and label are DNS1/DNS2, the same as on its events.
 jabs_jobs() {
     jabs_enabled || return 0
-    local args=(--job-id "${JOB_ID}" --job-name "${JOB_NAME}"
+    local args=(--job-id "${JOB_ID}" --job-name "${JOB_NAME}" --job-type DNS
         --target DNS1 DNS1 "${DNS1_HOST}:${SD_DEVICE}" "${BACKUP_BASE_DIR}/${DNS1_HOST}/"
         --target DNS2 DNS2 "${DNS2_HOST}:${SD_DEVICE}" "${BACKUP_BASE_DIR}/${DNS2_HOST}/")
     [[ -n "${JOB_CRON}" ]] && args+=(--cron "${JOB_CRON}")
@@ -678,7 +767,18 @@ image_node() {
         --source "${host}:${SD_DEVICE}" \
         --destination "${outfile}"
 
-    stop_services "$host"
+    if ! stop_services "$host"; then
+        # Put back whatever was already stopped; the EXIT trap stays armed until start_services has run.
+        start_services "$host" || true
+        jabs_event --event-type "error" --status "failed" \
+            --message "SD image failed: ${host}" --stage "Error" \
+            --run-id "${run_id}" --job-name "${job_name}" --target-id "${target_id}" \
+            --target-label "${target_label}" --backup-type "Image" \
+            --duration-seconds 0 \
+            --error-message "${LAST_ERROR}"
+        CURRENT_RUN_ID=""
+        return 1
+    fi
 
     log_info "Waiting ${FAILOVER_WAIT}s for keepalived VIP failover to peer ..."
     "$DRY_RUN" || sleep "$FAILOVER_WAIT"
@@ -695,6 +795,10 @@ image_node() {
     else
         local tmp_file="${outfile}.tmp"
         local dd_ok=false
+        # The image holds the node's whole disk: never readable by group or others, even briefly.
+        local old_umask
+        old_umask="$(umask)"
+        umask 077
         if jabs_enabled; then
             if _ssh "$host" "sudo dd if=${SD_DEVICE} bs=4M status=progress" \
                     2> >(stdbuf -oL tr '\r' '\n' | watch_dd_progress "${run_id}" "${job_name}" "${target_id}") \
@@ -707,6 +811,7 @@ image_node() {
                 dd_ok=true
             fi
         fi
+        umask "$old_umask"
         if "$dd_ok"; then
             mv "$tmp_file" "$outfile"
             chmod 600 "$outfile"
@@ -769,10 +874,9 @@ cleanup_old_images() {
 
     log_info "--- Cleanup: removing images older than ${IMAGE_RETENTION_DAYS} days ---"
 
-    local host node_name entry removed=0
-    for entry in "${DNS1_HOST}:DNS1" "${DNS2_HOST}:DNS2"; do
-        host="${entry%:*}"
-        node_name="${entry##*:}"
+    local host node_name removed=0
+    for node_name in DNS1 DNS2; do
+        host="$(node_host "$node_name")"
         local dir="${BACKUP_BASE_DIR}/${host}"
         [[ -d "$dir" ]] || continue
 
@@ -787,9 +891,13 @@ cleanup_old_images() {
         local -a purged_names=()
         while IFS= read -r -d '' old_file; do
             log_info "Removing old image: ${old_file}"
-            rm -f "$old_file"
-            purged_names+=("$(basename "$old_file")")
-            (( removed++ )) || true
+            # Only an image that is really gone is reported as purged.
+            if rm -f -- "$old_file"; then
+                purged_names+=("$(basename "$old_file")")
+                (( removed++ )) || true
+            else
+                log_error "Could not remove old image: ${old_file}"
+            fi
         done < <(find "$dir" -maxdepth 1 -name 'sd_image_*.img.gz' \
                      -mtime "+${IMAGE_RETENTION_DAYS}" -print0 2>/dev/null)
 
@@ -895,10 +1003,9 @@ preflight_checks() {
 
     # SSH connectivity (BatchMode=yes ensures we fail fast if keys aren't set up)
     # Checked even during --dry-run so a bad host/IP is caught up front.
-    local host node_name entry run_id
-    for entry in "${DNS1_HOST}:DNS1" "${DNS2_HOST}:DNS2"; do
-        host="${entry%:*}"
-        node_name="${entry##*:}"
+    local host node_name run_id
+    for node_name in DNS1 DNS2; do
+        host="$(node_host "$node_name")"
         if ! _ssh "$host" true 2>/dev/null; then
             run_id=""
             jabs_enabled && run_id="$(generate_uuid)"
@@ -950,6 +1057,16 @@ main() {
     log_info "dns_backup.sh started"
     "$DRY_RUN" && log_info "(dry-run mode — no files will be written)"
     log_info "========================================================"
+
+    local warning
+    for warning in ${STARTUP_WARNINGS[@]+"${STARTUP_WARNINGS[@]}"}; do
+        _log_write "[$(date '+%Y-%m-%d %H:%M:%S')] [WARN ] ${warning}" "$LOG_FILE"
+    done
+
+    if jabs_enabled && ! ensure_job_id; then
+        log_warn "Cannot save the job id to ${JOB_ID_FILE}; dashboard reporting is disabled for this run (set JOB_ID in dns_backup.conf or make state/ writable)"
+        JABS_DASHBOARD_URL=""
+    fi
 
     if "$JABS_SECRETS_IN_CONF"; then
         log_warn "dns_backup.conf sets JABS_DASHBOARD_URL/JABS_AGENT_KEY; they are ignored. Move them to ${ENV_FILE}"

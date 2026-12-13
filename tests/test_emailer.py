@@ -69,10 +69,10 @@ class EmailerTests(unittest.TestCase):
         self.assertEqual(server.sendmail.call_args[0][1], ["a@example.com", "b@example.com"])
         server.quit.assert_called_once()
 
-    def test_tls_can_be_disabled(self):
+    def test_login_is_refused_when_tls_is_off(self):
         with mock.patch("emailer.smtplib.SMTP") as smtp:
-            self._send({**BASE_ENV, "EMAIL_USE_TLS": "false"})
-        smtp.return_value.starttls.assert_not_called()
+            self.assertEqual(self._send({**BASE_ENV, "EMAIL_USE_TLS": "false"}), 1)
+        smtp.assert_not_called()
 
     def test_dev_mode_prefixes_subject(self):
         with open(self.env_path, "a", encoding="utf-8") as fh:
