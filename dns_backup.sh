@@ -691,7 +691,7 @@ parse_dd_progress_line() {
 # lines from stdin (after \r→\n translation), throttling both the local log
 # and the JABS progress POST to ~JABS_DD_PROGRESS_INTERVAL wall-clock seconds
 # (no percent/ETA available for a raw block device copy, so there's no
-# decile-based throttle here, unlike the other agents). Best-effort: a parse
+# per-percent throttle here, unlike the other agents). Best-effort: a parse
 # miss on any line is just skipped.
 watch_dd_progress() {
     local run_id="$1" job_name="$2" target_id="$3"
