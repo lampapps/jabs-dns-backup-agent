@@ -252,11 +252,11 @@ class WrapperTests(unittest.TestCase):
             os.chmod(fake, 0o755)
             capture, log = os.path.join(tmp, "capture"), os.path.join(tmp, "log")
             functions = "\n".join(_function(n) for n in ("jabs_enabled", "_jabs_call", "jabs_event", "jabs_heartbeat",
-                                                          "jabs_jobs", "jabs_purge"))
+                                                          "jabs_jobs", "jabs_purge", "node_id"))
             script = f"""set -uo pipefail
 DRY_RUN=false; JABS_DASHBOARD_URL=http://dash:5002; JABS_AGENT_KEY={KEY}; JABS_AGENT_VERSION=1.2.3
 JABS_TIMEOUT=5; JABS_HOSTNAME=workstation; JABS_CLIENT=/x/jabs_client.py; JOB_NAME="DNS Backup"; JOB_ID="dns-backup"
-DNS1_HOST=d1; DNS2_HOST=d2; SD_DEVICE=/dev/mmcblk0; BACKUP_BASE_DIR=/nas/b; JOB_CRON="0 1 * * 2"
+NODE_HOSTS=(d1 d2); SD_DEVICE=/dev/mmcblk0; BACKUP_BASE_DIR=/nas/b; JOB_CRON="0 1 * * 2"
 _JABS_WARNED=false
 log_warn() {{ echo "WARN: $*" >> "$LOG"; }}
 {functions}
@@ -464,10 +464,12 @@ class NodeFlowTests(unittest.TestCase):
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 open(path, "w", encoding="utf-8").close()
                 os.utime(path, (1, 1))
-            names = ("_ssh", "node_host", "stop_services", "start_services", "_note_error", "cleanup_old_images")
+            names = ("_ssh", "node_id", "node_host", "stop_services", "start_services", "_note_error", "prune_candidates",
+                     "cleanup_old_images")
             functions = "\n".join(_function(n) for n in names)
             script = f"""set -uo pipefail
-DRY_RUN=false; SSH_USER=pi; STOP_SERVICES="keepalived dns caddy"; DNS1_HOST="fe80::1"; DNS2_HOST="d2"
+DRY_RUN=false; SSH_USER=pi; STOP_SERVICES="keepalived dns caddy"; NODE_HOSTS=("fe80::1" d2); SSH_OPTS=(-o BatchMode=yes)
+REMOTE_SYSTEMCTL=/usr/bin/systemctl; IMAGE_KEEP_MIN=0; IMAGE_KEEP_COUNT=0
 BACKUP_BASE_DIR="{base}"; IMAGE_RETENTION_DAYS={retention}; LOG_DIR="{tmp}/logs"; LOG_FILE="{tmp}/logs/x.log"
 LAST_ERROR=""; _TRAP_NODE=""; _TRAP_SERVICES_STOPPED=false; _STOPPED_SERVICES=()
 log_info() {{ echo "INFO $*"; }}; log_warn() {{ echo "WARN $*"; }}; log_error() {{ echo "ERROR $*"; }}

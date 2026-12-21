@@ -7,7 +7,9 @@
 #   chmod 600 dns_backup.conf
 # =============================================================================
 
-# Hostnames or IPs of your two DNS nodes
+# Hostnames or IPs of your DNS nodes. For more than two, use NODES instead
+# (targets are DNS1, DNS2, ... by position, so keep the order):
+#   NODES="10.10.1.2 10.10.1.3 10.10.1.4"
 DNS1_HOST="10.10.1.2"
 DNS2_HOST="10.10.1.3"
 
@@ -40,10 +42,9 @@ JOB_NAME="DNS Backup"
 # and never change it afterwards.
 # JOB_ID="..."
 
-# Optional: cron expression matching this script's entry in the host's
-# crontab (e.g. "0 1 * * 2" for Tuesdays at 01:00). Shown on the dashboard as
-# the job's schedule, marked enabled. Advisory: the script cannot see the
-# crontab, so keep the two in step; it only runs when cron invokes it.
+# Optional: cron expression of /etc/cron.d/jabs-dns-backup (written by
+# deploy/install.sh --schedule "0 1 * * 2"). Shown on the dashboard as the
+# job's schedule, marked enabled. Advisory: keep the two in step.
 #JOB_CRON="0 1 * * 2"
 
 # ── Email alerts (optional, independent of the dashboard) ─────────────────
@@ -52,7 +53,7 @@ JOB_NAME="DNS Backup"
 # emailer.py (stdlib-only; requires python3). Leave EMAIL_SMTP_SERVER empty
 # to disable. SMTP credentials (JABS_SMTP_USERNAME / JABS_SMTP_PASSWORD) go
 # in .env next to this script, not here — see .env.example.
-# Verify the setup with: ./dns_backup.sh --test-email
+# Verify the setup with: sudo jabs-dns-backup test-email
 #EMAIL_SMTP_SERVER="smtp.example.com"
 #EMAIL_SMTP_PORT=587
 #EMAIL_USE_TLS=true
@@ -103,3 +104,25 @@ BACKUP_BASE_DIR="/mnt/nas-unas/backups"
 # Allows keepalived to reclaim the VIP and the node to fully rejoin.
 #REJOIN_WAIT=30
 
+
+# SSH key used only for the nodes (created by "jabs-dns-backup setup") and the
+# pinned host keys. Unknown or changed host keys are refused.
+#SSH_KEY="state/id_ed25519"
+#KNOWN_HOSTS_FILE="state/known_hosts"
+
+# Before a node is stopped, another node must be serving (its services active
+# and, if set, answering this name; needs dig). Waits this long, else skips it.
+#DNS_CHECK_NAME="example.com"
+#PEER_WAIT_SECONDS=120
+
+# Decompress each image and compare its size with the card, and write a
+# .sha256 file beside it.
+#VERIFY_IMAGE=true
+
+# Retention: always keep the newest N images of a node, and cap the count
+# per node (0 = no cap). IMAGE_RETENTION_DAYS applies to the rest.
+#IMAGE_KEEP_MIN=2
+#IMAGE_KEEP_COUNT=0
+
+# Refuse to run when the NAS has less free space than this (GB).
+#MIN_FREE_GB=10

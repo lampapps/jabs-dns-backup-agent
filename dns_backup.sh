@@ -10,11 +10,11 @@
 #   4. Restart services and wait for the node to fully rejoin
 #   5. Repeat for the other node
 #
-# Run from your WORKSTATION (not on the RPi). Requires SSH key-based
-# authentication with passwordless sudo for 'dd' and 'systemctl' on each node.
+# Run from your WORKSTATION (not on the RPi), as root by cron. Requires SSH key-based
+# authentication and a narrow passwordless sudo rule on each node (see --print-sudoers).
 #
 # Usage:
-#   ./dns_backup.sh [--dry-run] [--test-email] [--help]
+#   ./dns_backup.sh [--dry-run] [--check] [--print-sudoers] [--test-email] [--help]
 #
 # Config file (sourced if present, in the same directory as this script):
 #   dns_backup.conf
@@ -27,8 +27,8 @@
 #                  Debian/Ubuntu : sudo apt install python3
 #                  RHEL/Fedora   : sudo dnf install python3
 #
-# Cron example (weekly, Tuesdays at 01:00, on your workstation):
-#   0 1 * * 2 /usr/local/sbin/dns_backup.sh
+# Cron example (weekly, Tuesdays at 01:00, on your workstation); deploy/install.sh writes it for you:
+#   0 1 * * 2 root /usr/local/bin/jabs-dns-backup run
 # =============================================================================
 
 set -uo pipefail
@@ -38,7 +38,14 @@ set -uo pipefail
 # -----------------------------------------------------------------------------
 DNS1_HOST="${DNS1_HOST:-dns1}"        # hostname or IP of first node
 DNS2_HOST="${DNS2_HOST:-dns2}"        # hostname or IP of second node
+# Every node to image, space-separated, in imaging order. Default: DNS1_HOST and DNS2_HOST. The nodes are reported
+# to the dashboard as the targets DNS1, DNS2, ... by position, so only append new nodes; never reorder.
+NODES="${NODES:-}"
 SSH_USER="${SSH_USER:-pi}"            # SSH login user on each node
+# Private key used for the nodes, and the file that pins their host keys (both made by `jabs-dns-backup setup`).
+# The key is used only when it exists; the host keys are always checked strictly.
+SSH_KEY="${SSH_KEY:-}"
+KNOWN_HOSTS_FILE="${KNOWN_HOSTS_FILE:-}"
 
 # Built-in SD card block device on RPi4
 SD_DEVICE="${SD_DEVICE:-/dev/mmcblk0}"
@@ -56,18 +63,33 @@ FAILOVER_WAIT="${FAILOVER_WAIT:-20}"
 # Gives the restarted node time to reclaim the VIP and fully rejoin.
 REJOIN_WAIT="${REJOIN_WAIT:-30}"
 
+# Before a node is stopped, at least one other node must be serving: every STOP_SERVICES unit active and, when
+# DNS_CHECK_NAME is set, answering that name (needs `dig`). It is retried for up to PEER_WAIT_SECONDS.
+DNS_CHECK_NAME="${DNS_CHECK_NAME:-}"
+PEER_WAIT_SECONDS="${PEER_WAIT_SECONDS:-120}"
+
+# After each image: read it back (gzip) and compare its size with the card's, then write <image>.sha256.
+VERIFY_IMAGE="${VERIFY_IMAGE:-true}"
+
 # NAS mount point — must be mounted and writable on this workstation
 NAS_MOUNT="${NAS_MOUNT:-/mnt/nas-unas}"
 BACKUP_BASE_DIR="${BACKUP_BASE_DIR:-${NAS_MOUNT}/backups}"
 
-# Days to keep old image files per node (0 = keep forever)
+# Days to keep old image files per node (0 = no age limit)
 IMAGE_RETENTION_DAYS="${IMAGE_RETENTION_DAYS:-90}"
+# Never delete the newest N images of a node, however old, so a run of failed backups cannot empty the folder.
+IMAGE_KEEP_MIN="${IMAGE_KEEP_MIN:-2}"
+# Keep at most the newest N images of a node (0 = no count limit)
+IMAGE_KEEP_COUNT="${IMAGE_KEEP_COUNT:-0}"
+# Refuse to start when the NAS has less free space than this (GB; 0 = do not check)
+MIN_FREE_GB="${MIN_FREE_GB:-10}"
 
 # -----------------------------------------------------------------------------
 # Load config file (must be owner-readable only — may contain SSH details)
 # -----------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly CONFIG_FILE="${SCRIPT_DIR}/dns_backup.conf"
+readonly STATE_DIR="${SCRIPT_DIR}/state"
 
 # Reported to the JABS dashboard as this agent's version; the number lives in the VERSION file next to this script.
 SCRIPT_VERSION="$(tr -d '[:space:]' < "${SCRIPT_DIR}/VERSION" 2>/dev/null || true)"
@@ -180,7 +202,7 @@ JABS_AGENT_VERSION="${SCRIPT_VERSION}"
 # is only the display label. Unless dns_backup.conf sets JOB_ID, a UUID is
 # generated on the first run and kept in state/job_id (see ensure_job_id).
 JOB_ID="${JOB_ID:-}"
-readonly JOB_ID_FILE="${SCRIPT_DIR}/state/job_id"
+readonly JOB_ID_FILE="${STATE_DIR}/job_id"
 
 # Optional: cron expression matching this script's crontab entry, reported
 # to the dashboard for the "Next Event" column. Purely advisory — this
@@ -214,6 +236,16 @@ EMAILER="${SCRIPT_DIR}/emailer.py"
 # -----------------------------------------------------------------------------
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 
+# The nodes, in imaging order; node i is reported as DNS<i+1>. A host is never packed into a delimited string
+# together with its id, so an IPv6 literal stays whole.
+read -ra NODE_HOSTS <<< "${NODES:-${DNS1_HOST} ${DNS2_HOST}}"
+: "${SSH_KEY:=${STATE_DIR}/ssh/id_ed25519}"
+: "${KNOWN_HOSTS_FILE:=${STATE_DIR}/known_hosts}"
+readonly LOCK_FILE="${STATE_DIR}/lock"
+# The only commands the nodes' sudo rule allows (see print_sudoers); the script runs them by these exact paths.
+readonly REMOTE_DD="/usr/bin/dd"
+readonly REMOTE_SYSTEMCTL="/usr/bin/systemctl"
+
 # Logs live locally next to the script (same style as the other JABS agents),
 # not on the NAS alongside the images. Old logs are pruned in
 # cleanup_old_images(), alongside their associated image files.
@@ -222,6 +254,8 @@ readonly LOG_FILE="${LOG_DIR}/sd_image_backup_${TIMESTAMP}.log"
 
 DRY_RUN=false
 TEST_EMAIL=false
+CHECK_ONLY=false
+PRINT_SUDOERS=false
 ERRORS=0
 
 # Reason for the most recent failure, included in alert emails.
@@ -307,17 +341,139 @@ die() {
 # -----------------------------------------------------------------------------
 # SSH helper
 # -----------------------------------------------------------------------------
-_ssh() {
-    local host="$1"; shift
-    ssh -o ConnectTimeout=15 -o BatchMode=yes "${SSH_USER}@${host}" "$@"
+# build_ssh_opts  →  fills SSH_OPTS: no prompts, host keys pinned in KNOWN_HOSTS_FILE (never trusted on first
+# use), and the dedicated key when it exists.
+build_ssh_opts() {
+    SSH_OPTS=(-o ConnectTimeout=15 -o BatchMode=yes -o StrictHostKeyChecking=yes
+        -o "UserKnownHostsFile=${KNOWN_HOSTS_FILE}")
+    if [[ -r "${SSH_KEY}" ]]; then
+        SSH_OPTS+=(-i "${SSH_KEY}" -o IdentitiesOnly=yes)
+    fi
 }
 
-# node_host NODE  →  prints the host of DNS1 or DNS2 (kept apart from the node id, so an IPv6 literal is safe).
+_ssh() {
+    local host="$1"; shift
+    ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} "${SSH_USER}@${host}" "$@"
+}
+
+# node_id INDEX  →  prints the node's id on the dashboard (INDEX counts from 0): DNS1, DNS2, ...
+node_id() {
+    printf 'DNS%s' "$(( $1 + 1 ))"
+}
+
+# node_host NODE  →  prints the host of DNS1, DNS2, ... (kept apart from the node id, so an IPv6 literal is safe).
 node_host() {
-    case "$1" in
-        DNS1) printf '%s' "${DNS1_HOST}" ;;
-        DNS2) printf '%s' "${DNS2_HOST}" ;;
-    esac
+    local n="${1#DNS}"
+    [[ "$n" =~ ^[1-9][0-9]*$ ]] || return 1
+    printf '%s' "${NODE_HOSTS[n-1]:-}"
+}
+
+# validate_config  →  prints one line per problem in the settings and fails when there is any. Hosts, devices and
+# service names end up in ssh and remote shell commands, so only plain characters are accepted.
+validate_config() {
+    local bad=0 name host svc seen=" "
+    _bad() { echo "$1"; bad=1; }
+    if (( ${#NODE_HOSTS[@]} < 2 )); then
+        _bad "at least two nodes are needed (DNS1_HOST and DNS2_HOST, or NODES)"
+    fi
+    for host in ${NODE_HOSTS[@]+"${NODE_HOSTS[@]}"}; do
+        [[ "$host" =~ ^[A-Za-z0-9][A-Za-z0-9._:%-]*$ ]] || _bad "node host '${host}' has unsupported characters"
+        [[ "$seen" == *" ${host} "* ]] && _bad "node host '${host}' is listed twice"
+        seen+="${host} "
+    done
+    [[ "$SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || _bad "SSH_USER '${SSH_USER}' is not a plain user name"
+    [[ "$SD_DEVICE" =~ ^/dev/[A-Za-z0-9/_-]+$ ]] || _bad "SD_DEVICE '${SD_DEVICE}' is not a /dev path of plain characters"
+    for svc in $STOP_SERVICES; do
+        [[ "$svc" =~ ^[A-Za-z0-9@._-]+$ ]] || _bad "service '${svc}' has unsupported characters"
+    done
+    [[ -n "${STOP_SERVICES// /}" ]] || _bad "STOP_SERVICES is empty"
+    for name in FAILOVER_WAIT REJOIN_WAIT PEER_WAIT_SECONDS IMAGE_RETENTION_DAYS IMAGE_KEEP_MIN IMAGE_KEEP_COUNT \
+            MIN_FREE_GB JABS_PROGRESS_INTERVAL JABS_DD_PROGRESS_INTERVAL; do
+        [[ "${!name}" =~ ^[0-9]+$ ]] || _bad "${name} '${!name}' is not a whole number"
+    done
+    [[ "$VERIFY_IMAGE" == true || "$VERIFY_IMAGE" == false ]] || _bad "VERIFY_IMAGE must be true or false"
+    [[ -z "$DNS_CHECK_NAME" || "$DNS_CHECK_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || _bad "DNS_CHECK_NAME has unsupported characters"
+    [[ "$NAS_MOUNT" == /* && "$BACKUP_BASE_DIR" == /* ]] || _bad "NAS_MOUNT and BACKUP_BASE_DIR must be absolute paths"
+    return "$bad"
+}
+
+# sudo_commands  →  prints the commands the nodes must allow without a password, one per line: reading the card,
+# and stopping and starting each service. Nothing else is needed.
+sudo_commands() {
+    local svc
+    echo "${REMOTE_DD} if=${SD_DEVICE} bs=4M"
+    echo "${REMOTE_DD} if=${SD_DEVICE} bs=4M status=progress"
+    for svc in $STOP_SERVICES; do
+        echo "${REMOTE_SYSTEMCTL} stop ${svc}"
+        echo "${REMOTE_SYSTEMCTL} start ${svc}"
+    done
+}
+
+# print_sudoers  →  prints the sudoers.d file for the nodes. sudoers wants `=` escaped in command arguments.
+print_sudoers() {
+    local cmd first=true
+    echo "# JABS DNS backup: image the SD card and stop or start the DNS services, nothing else."
+    echo "Cmnd_Alias JABS_DNS_BACKUP = \\"
+    while IFS= read -r cmd; do
+        "$first" || echo ", \\"
+        first=false
+        printf '    %s' "${cmd//=/\\=}"
+    done < <(sudo_commands)
+    echo
+    echo "${SSH_USER} ALL=(root) NOPASSWD: JABS_DNS_BACKUP"
+}
+
+# node_sudo_missing HOST  →  prints each required command the node would ask a password for; fails when any.
+node_sudo_missing() {
+    local host="$1" cmd rc=0
+    while IFS= read -r cmd; do
+        if ! _ssh "$host" "sudo -n -l ${cmd}" >/dev/null 2>&1; then
+            echo "$cmd"
+            rc=1
+        fi
+    done < <(sudo_commands)
+    return "$rc"
+}
+
+# node_healthy HOST  →  succeeds when every STOP_SERVICES unit is active on HOST and, when DNS_CHECK_NAME is set
+# and dig is installed, HOST answers that name.
+node_healthy() {
+    local host="$1"
+    _ssh "$host" "for s in ${STOP_SERVICES}; do systemctl is-active --quiet \"\$s\" || exit 1; done" 2>/dev/null \
+        || return 1
+    if [[ -n "$DNS_CHECK_NAME" ]] && command -v dig &>/dev/null; then
+        [[ -n "$(dig +short +time=3 +tries=1 "@${host}" "${DNS_CHECK_NAME}" 2>/dev/null)" ]] || return 1
+    fi
+    return 0
+}
+
+# wait_for_peer HOST  →  succeeds once any node other than HOST is healthy, retrying for PEER_WAIT_SECONDS: a node
+# is only stopped while someone else can answer. A stopped peer (just restarted) gets time to rejoin.
+wait_for_peer() {
+    local self="$1" host waited=0
+    if "$DRY_RUN"; then
+        log_info "[DRY RUN] Would check that another node is serving before stopping ${self}"
+        return 0
+    fi
+    while :; do
+        for host in "${NODE_HOSTS[@]}"; do
+            [[ "$host" == "$self" ]] && continue
+            if node_healthy "$host"; then
+                log_info "Peer ${host} is serving; safe to stop ${self}"
+                return 0
+            fi
+        done
+        (( waited >= PEER_WAIT_SECONDS )) && return 1
+        sleep 10
+        waited=$(( waited + 10 ))
+    done
+}
+
+# acquire_lock  →  takes the run lock (kept until the script exits); fails when another run holds it.
+acquire_lock() {
+    ( umask 077; mkdir -p "${STATE_DIR}" ) 2>/dev/null || return 2
+    exec 9>>"${LOCK_FILE}" || return 2
+    flock -n 9
 }
 
 # -----------------------------------------------------------------------------
@@ -341,7 +497,7 @@ stop_services() {
     local svc
     for svc in "${svcs[@]}"; do
         _STOPPED_SERVICES+=( "$svc" )
-        if _ssh "$host" "sudo systemctl stop ${svc}" 2>/dev/null; then
+        if _ssh "$host" "sudo -n ${REMOTE_SYSTEMCTL} stop ${svc}" 2>/dev/null; then
             log_info "  Stopped: ${svc}"
         else
             log_error "  Could not stop ${svc} on ${host}"
@@ -377,7 +533,7 @@ start_services() {
     log_info "Starting services on ${host} (${restart_list}) ..."
     local svc failed=()
     for svc in "${reversed[@]}"; do
-        if _ssh "$host" "sudo systemctl start ${svc}" 2>/dev/null; then
+        if _ssh "$host" "sudo -n ${REMOTE_SYSTEMCTL} start ${svc}" 2>/dev/null; then
             log_info "  Started: ${svc}"
         else
             log_warn "  Could not start ${svc} on ${host}"
@@ -606,12 +762,14 @@ jabs_heartbeat() {
 
 # jabs_jobs  →  tells the dashboard what this job copies and when cron runs it, for the Agents page (POST
 # /api/v2/jobs). The schedule is JOB_CRON: the script cannot see the crontab, so a set JOB_CRON counts as enabled.
-# Each node is a target: id and label are DNS1/DNS2, the same as on its events.
+# Each node is a target: id and label are DNS1, DNS2, ..., the same as on its events.
 jabs_jobs() {
     jabs_enabled || return 0
-    local args=(--job-id "${JOB_ID}" --job-name "${JOB_NAME}" --job-type DNS
-        --target DNS1 DNS1 "${DNS1_HOST}:${SD_DEVICE}" "${BACKUP_BASE_DIR}/${DNS1_HOST}/"
-        --target DNS2 DNS2 "${DNS2_HOST}:${SD_DEVICE}" "${BACKUP_BASE_DIR}/${DNS2_HOST}/")
+    local args=(--job-id "${JOB_ID}" --job-name "${JOB_NAME}" --job-type DNS) i id
+    for i in "${!NODE_HOSTS[@]}"; do
+        id="$(node_id "$i")"
+        args+=(--target "$id" "$id" "${NODE_HOSTS[i]}:${SD_DEVICE}" "${BACKUP_BASE_DIR}/${NODE_HOSTS[i]}/")
+    done
     [[ -n "${JOB_CRON}" ]] && args+=(--cron "${JOB_CRON}")
     _jabs_call jobs "${args[@]}"
     return 0
@@ -714,6 +872,62 @@ watch_dd_progress() {
 }
 
 # -----------------------------------------------------------------------------
+# Image integrity
+# -----------------------------------------------------------------------------
+# device_bytes HOST  →  prints the size of the node's SD card in bytes (from sysfs, no sudo needed), or nothing.
+device_bytes() {
+    local host="$1" dev sectors
+    dev="$(basename "${SD_DEVICE}")"
+    sectors="$(_ssh "$host" "cat /sys/block/${dev}/size" 2>/dev/null | tr -d '[:space:]')" || return 0
+    [[ "$sectors" =~ ^[0-9]+$ ]] || return 0
+    printf '%s' "$(( sectors * 512 ))"
+}
+
+# verify_image FILE [EXPECTED_BYTES]  →  reads the whole image back: it must be a valid gzip stream, not empty, and
+# when the card's size is known decompress to exactly that many bytes. Prints the reason on failure.
+verify_image() {
+    local file="$1" expected="${2:-}" actual
+    if ! actual="$(gzip -dc -- "$file" 2>/dev/null | wc -c)" || [[ ! "$actual" =~ ^[0-9]+$ ]]; then
+        echo "the image is not a valid gzip stream"
+        return 1
+    fi
+    if (( actual == 0 )); then
+        echo "the image is empty"
+        return 1
+    fi
+    if [[ -n "$expected" ]] && (( actual != expected )); then
+        echo "the image holds ${actual} bytes but the card has ${expected}"
+        return 1
+    fi
+    return 0
+}
+
+# finalize_image TMP FINAL [EXPECTED_BYTES]  →  verifies TMP (unless VERIFY_IMAGE=false), moves it to FINAL, makes
+# it mode 600 and writes FINAL.sha256. Fails, leaving nothing at FINAL, when the check does not pass.
+finalize_image() {
+    local tmp="$1" final="$2" expected="${3:-}" reason
+    if [[ "$VERIFY_IMAGE" == true ]]; then
+        log_info "Verifying $(basename "$final") ..."
+        if ! reason="$(verify_image "$tmp" "$expected")"; then
+            log_error "Image check failed: ${reason}"
+            _note_error "image check failed: ${reason}"
+            rm -f "$tmp"
+            return 1
+        fi
+        [[ -n "$expected" ]] || log_warn "The card's size is unknown, so only the gzip stream was checked"
+    fi
+    mv -- "$tmp" "$final" || { _note_error "cannot move the image into place"; return 1; }
+    chmod 600 "$final"
+    if [[ "$VERIFY_IMAGE" == true ]]; then
+        if ( umask 077; cd "$(dirname "$final")" && sha256sum -- "$(basename "$final")" > "$(basename "$final").sha256" ); then
+            log_info "Checksum saved: $(basename "$final").sha256"
+        else
+            log_warn "Could not write the checksum file for $(basename "$final")"
+        fi
+    fi
+}
+
+# -----------------------------------------------------------------------------
 # Image a single node
 # -----------------------------------------------------------------------------
 image_node() {
@@ -767,6 +981,22 @@ image_node() {
         --source "${host}:${SD_DEVICE}" \
         --destination "${outfile}"
 
+    if ! wait_for_peer "$host"; then
+        log_error "No other node is serving; ${host} is left running"
+        _note_error "no other node was serving within ${PEER_WAIT_SECONDS}s, so ${host} was not stopped"
+        jabs_event --event-type "error" --status "failed" \
+            --message "SD image skipped: ${host}" --stage "Error" \
+            --run-id "${run_id}" --job-name "${job_name}" --target-id "${target_id}" \
+            --target-label "${target_label}" --backup-type "Image" \
+            --duration-seconds 0 \
+            --error-message "${LAST_ERROR}"
+        CURRENT_RUN_ID=""
+        return 1
+    fi
+
+    local expected_bytes=""
+    "$DRY_RUN" || expected_bytes="$(device_bytes "$host")"
+
     if ! stop_services "$host"; then
         # Put back whatever was already stopped; the EXIT trap stays armed until start_services has run.
         start_services "$host" || true
@@ -784,40 +1014,36 @@ image_node() {
     "$DRY_RUN" || sleep "$FAILOVER_WAIT"
 
     log_info "Starting SD card image — this will take a while ..."
-    local imaging_failed=false
+    local imaging_failed=false image_pending=false tmp_file="${outfile}.tmp"
     local image_start_epoch
     image_start_epoch="$(date +%s)"
 
     _start_progress_heartbeat "${run_id}" "${host}" "${target_id}" "${target_label}" "${image_start_epoch}"
 
     if "$DRY_RUN"; then
-        log_info "[DRY RUN] Would run: ssh ${SSH_USER}@${host} 'sudo dd if=${SD_DEVICE} bs=4M 2>/dev/null' | gzip > ${outfile}"
+        log_info "[DRY RUN] Would run: ssh ${SSH_USER}@${host} 'sudo -n ${REMOTE_DD} if=${SD_DEVICE} bs=4M 2>/dev/null' | gzip > ${outfile}"
     else
-        local tmp_file="${outfile}.tmp"
         local dd_ok=false
         # The image holds the node's whole disk: never readable by group or others, even briefly.
         local old_umask
         old_umask="$(umask)"
         umask 077
         if jabs_enabled; then
-            if _ssh "$host" "sudo dd if=${SD_DEVICE} bs=4M status=progress" \
+            if _ssh "$host" "sudo -n ${REMOTE_DD} if=${SD_DEVICE} bs=4M status=progress" \
                     2> >(stdbuf -oL tr '\r' '\n' | watch_dd_progress "${run_id}" "${job_name}" "${target_id}") \
                     | gzip > "$tmp_file"; then
                 dd_ok=true
             fi
             wait
         else
-            if _ssh "$host" "sudo dd if=${SD_DEVICE} bs=4M 2>/dev/null" | gzip > "$tmp_file"; then
+            if _ssh "$host" "sudo -n ${REMOTE_DD} if=${SD_DEVICE} bs=4M 2>/dev/null" | gzip > "$tmp_file"; then
                 dd_ok=true
             fi
         fi
         umask "$old_umask"
         if "$dd_ok"; then
-            mv "$tmp_file" "$outfile"
-            chmod 600 "$outfile"
-            local size
-            size=$(du -sh "$outfile" | cut -f1)
-            log_info "Image saved: $(basename "$outfile") (${size})"
+            # Checked and moved into place once the node's services are back (reading it takes a while).
+            image_pending=true
         else
             log_error "dd/gzip pipeline failed for ${host}"
             _note_error "dd/gzip pipeline failed for ${host}"
@@ -831,6 +1057,14 @@ image_node() {
     local services_failed=false
     start_services "$host" || services_failed=true
 
+    if "$image_pending"; then
+        if finalize_image "$tmp_file" "$outfile" "$expected_bytes"; then
+            log_info "Image saved: $(basename "$outfile") ($(du -sh "$outfile" | cut -f1))"
+        else
+            imaging_failed=true
+        fi
+    fi
+
     local duration=$(( $(date +%s) - image_start_epoch ))
 
     if "$imaging_failed"; then
@@ -839,7 +1073,7 @@ image_node() {
             --run-id "${run_id}" --job-name "${job_name}" --target-id "${target_id}" \
             --target-label "${target_label}" --backup-type "Image" \
             --duration-seconds "${duration}" \
-            --error-message "dd/gzip pipeline failed for ${host}"
+            --error-message "${LAST_ERROR:-imaging failed for ${host}}"
         CURRENT_RUN_ID=""
         return 1
     fi
@@ -867,24 +1101,41 @@ image_node() {
 # -----------------------------------------------------------------------------
 # Remove old image files
 # -----------------------------------------------------------------------------
+# prune_candidates DIR  →  prints (NUL-separated) the images in DIR to delete. Images are ordered newest first by
+# name (the timestamp in it); the newest IMAGE_KEEP_MIN are never listed, then an image goes when it is older than
+# IMAGE_RETENTION_DAYS or beyond the newest IMAGE_KEEP_COUNT (each limit is off at 0).
+prune_candidates() {
+    local dir="$1" file index=0 now mtime
+    now="$(date +%s)"
+    while IFS= read -r -d '' file; do
+        index=$(( index + 1 ))
+        (( index <= IMAGE_KEEP_MIN )) && continue
+        mtime="$(stat -c %Y -- "$file" 2>/dev/null)" || continue
+        if (( IMAGE_RETENTION_DAYS > 0 && now - mtime > IMAGE_RETENTION_DAYS * 86400 )) \
+                || (( IMAGE_KEEP_COUNT > 0 && index > IMAGE_KEEP_COUNT )); then
+            printf '%s\0' "$file"
+        fi
+    done < <(find "$dir" -maxdepth 1 -name 'sd_image_*.img.gz' -print0 2>/dev/null | sort -zr)
+}
+
 cleanup_old_images() {
-    if (( IMAGE_RETENTION_DAYS == 0 )); then
+    if (( IMAGE_RETENTION_DAYS == 0 && IMAGE_KEEP_COUNT == 0 )); then
         return 0
     fi
 
-    log_info "--- Cleanup: removing images older than ${IMAGE_RETENTION_DAYS} days ---"
+    log_info "--- Cleanup: images older than ${IMAGE_RETENTION_DAYS} days (0 = no limit) or beyond the newest ${IMAGE_KEEP_COUNT} (0 = no limit); the newest ${IMAGE_KEEP_MIN} are kept ---"
 
-    local host node_name removed=0
-    for node_name in DNS1 DNS2; do
-        host="$(node_host "$node_name")"
+    local host node_name removed=0 i
+    for i in "${!NODE_HOSTS[@]}"; do
+        node_name="$(node_id "$i")"
+        host="${NODE_HOSTS[i]}"
         local dir="${BACKUP_BASE_DIR}/${host}"
         [[ -d "$dir" ]] || continue
 
         if "$DRY_RUN"; then
             local count
-            count=$(find "$dir" -maxdepth 1 -name 'sd_image_*.img.gz' \
-                -mtime "+${IMAGE_RETENTION_DAYS}" 2>/dev/null | wc -l)
-            log_info "[DRY RUN] Would remove ${count} image(s) older than ${IMAGE_RETENTION_DAYS} days from ${dir}"
+            count=$(prune_candidates "$dir" | tr -cd '\0' | wc -c)
+            log_info "[DRY RUN] Would remove ${count} image(s) from ${dir}"
             continue
         fi
 
@@ -893,23 +1144,23 @@ cleanup_old_images() {
             log_info "Removing old image: ${old_file}"
             # Only an image that is really gone is reported as purged.
             if rm -f -- "$old_file"; then
+                rm -f -- "${old_file}.sha256"
                 purged_names+=("$(basename "$old_file")")
                 (( removed++ )) || true
             else
                 log_error "Could not remove old image: ${old_file}"
             fi
-        done < <(find "$dir" -maxdepth 1 -name 'sd_image_*.img.gz' \
-                     -mtime "+${IMAGE_RETENTION_DAYS}" -print0 2>/dev/null)
+        done < <(prune_candidates "$dir")
 
         if (( ${#purged_names[@]} > 0 )); then
-            # The target is the node (DNS1/DNS2), the same id its events carry.
+            # The target is the node (DNS1, DNS2, ...), the same id its events carry.
             local -a purge_args=(--target-id "${node_name}")
             local name
             for name in "${purged_names[@]}"; do
                 purge_args+=(--external-id "${name}")
             done
             jabs_purge "${purge_args[@]}" \
-                --message "Removed ${#purged_names[@]} image(s) older than ${IMAGE_RETENTION_DAYS} days"
+                --message "Removed ${#purged_names[@]} old image(s)"
         fi
     done
 
@@ -920,6 +1171,7 @@ cleanup_old_images() {
     fi
 
     # Scrub old run logs on the same schedule as the images they document.
+    (( IMAGE_RETENTION_DAYS > 0 )) || return 0
     if "$DRY_RUN"; then
         local log_count
         log_count=$(find "$LOG_DIR" -maxdepth 1 -name 'sd_image_backup_*.log' \
@@ -949,24 +1201,26 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Creates compressed SD card images of both HA DNS nodes via SSH, written to
-the NAS. Services are stopped on each node before imaging (keepalived hands
-the VIP to the peer for zero downtime) and restarted after.
+Creates compressed SD card images of the HA DNS nodes via SSH, written to the
+NAS, one node at a time. Services are stopped on a node before imaging
+(keepalived hands the VIP to a peer for zero downtime) and restarted after.
 
-Run from your workstation. Requires SSH key-based auth with passwordless
-sudo for 'dd' and 'systemctl' on each node. See README for setup.
+Run from your workstation, as root by cron. Needs SSH key authentication with
+host keys pinned in state/known_hosts and a narrow passwordless sudo rule on
+each node. The jabs-dns-backup command sets all of that up (see docs/install.md).
 
 Options:
-  --dry-run      Show what would be done without creating images
-  --test-email   Send a test alert email using the EMAIL_* settings and exit
-  --help         Show this help message
+  --dry-run        Show what would be done without creating images
+  --check          Check the settings, NAS, nodes, sudo rights, dashboard and cron; change nothing
+  --print-sudoers  Print the sudoers.d file the nodes need (for SSH_USER, SD_DEVICE and STOP_SERVICES)
+  --test-email     Send a test alert email using the EMAIL_* settings and exit
+  --help           Show this help message
 
 Configuration is read from dns_backup.conf in the same directory as this script.
 Dashboard settings (JABS_DASHBOARD_URL, JABS_AGENT_KEY) and email credentials (JABS_SMTP_USERNAME/JABS_SMTP_PASSWORD) are read from .env.
-Images are written to: ${BACKUP_BASE_DIR}/<node>/sd_image_<timestamp>.img.gz
+Images are written to: ${BACKUP_BASE_DIR}/<node>/sd_image_<timestamp>.img.gz (+ .sha256)
 
-To restore a node from an image:
-  gunzip -c <image.img.gz> | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+To restore a node from an image, use: jabs-dns-backup restore IMAGE DEVICE
 EOF
     exit 0
 }
@@ -974,14 +1228,28 @@ EOF
 # -----------------------------------------------------------------------------
 # Preflight checks
 # -----------------------------------------------------------------------------
+# free_gb DIR  →  prints the whole GB available on the filesystem of DIR.
+free_gb() {
+    local kb
+    kb="$(df -Pk "$1" 2>/dev/null | awk 'NR==2 {print $4}')"
+    [[ "$kb" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "$(( kb / 1024 / 1024 ))"
+}
+
 preflight_checks() {
-    log_info "DNS1: ${DNS1_HOST}   DNS2: ${DNS2_HOST}"
+    local tool
+    log_info "Nodes: ${NODE_HOSTS[*]}"
     log_info "SSH user: ${SSH_USER}   SD device: ${SD_DEVICE}"
     log_info "Backup base: ${BACKUP_BASE_DIR}"
+
+    for tool in ssh gzip wc sha256sum flock; do
+        command -v "$tool" &>/dev/null || die "${tool} is not installed"
+    done
 
     if jabs_enabled; then
         command -v python3 &>/dev/null || die "JABS_DASHBOARD_URL is set but python3 is not installed"
         command -v stdbuf &>/dev/null || die "JABS_DASHBOARD_URL is set but stdbuf is not installed (required for progress reporting)"
+        command -v bc &>/dev/null || die "JABS_DASHBOARD_URL is set but bc is not installed (required for progress reporting)"
         [[ -f "${JABS_CLIENT}" ]] || die "JABS_DASHBOARD_URL is set but ${JABS_CLIENT} is missing"
         [[ -z "${JABS_AGENT_KEY}" ]] && die "JABS_DASHBOARD_URL is set but JABS_AGENT_KEY is empty — register this agent on the dashboard's Agents page and set its API key"
     fi
@@ -999,13 +1267,23 @@ preflight_checks() {
         # NAS mount
         mountpoint -q "$NAS_MOUNT" || die "NAS mount ${NAS_MOUNT} is not mounted — aborting"
         [[ -w "$NAS_MOUNT" ]]      || die "NAS mount ${NAS_MOUNT} is not writable — aborting"
+        if (( MIN_FREE_GB > 0 )); then
+            local free
+            if free="$(free_gb "$NAS_MOUNT")" && (( free < MIN_FREE_GB )); then
+                die "Only ${free} GB free on ${NAS_MOUNT} (MIN_FREE_GB=${MIN_FREE_GB}) — aborting"
+            fi
+        fi
     fi
+
+    [[ -s "${KNOWN_HOSTS_FILE}" ]] \
+        || die "No pinned host keys in ${KNOWN_HOSTS_FILE}. Run: jabs-dns-backup setup"
 
     # SSH connectivity (BatchMode=yes ensures we fail fast if keys aren't set up)
     # Checked even during --dry-run so a bad host/IP is caught up front.
-    local host node_name run_id
-    for node_name in DNS1 DNS2; do
-        host="$(node_host "$node_name")"
+    local host node_name run_id missing i
+    for i in "${!NODE_HOSTS[@]}"; do
+        host="${NODE_HOSTS[i]}"
+        node_name="$(node_id "$i")"
         if ! _ssh "$host" true 2>/dev/null; then
             run_id=""
             jabs_enabled && run_id="$(generate_uuid)"
@@ -1014,14 +1292,156 @@ preflight_checks() {
                 --backup-type "Image" --duration-seconds 0 \
                 --message "${node_name} preflight SSH check failed (${host})" \
                 --error-message "Cannot SSH to ${host} as ${SSH_USER} without a password prompt"
-            die "Cannot SSH to ${host} as ${SSH_USER} without a password prompt.
-  Set up SSH key authentication first:
-    ssh-copy-id ${SSH_USER}@${host}
-  Then ensure passwordless sudo for dd and systemctl on ${host}:
-    echo '${SSH_USER} ALL=(ALL) NOPASSWD: /usr/bin/dd, /usr/bin/systemctl' | sudo tee /etc/sudoers.d/sd_image_backup"
+            die "Cannot SSH to ${host} as ${SSH_USER} without a password prompt, or its host key is not pinned.
+  Run: jabs-dns-backup setup"
         fi
         log_info "SSH OK: ${host}"
+        if missing="$(node_sudo_missing "$host")"; then
+            log_info "sudo OK: ${host}"
+        else
+            die "${host} asks ${SSH_USER} for a password to run: ${missing//$'\n'/; }
+  On each node, install the sudoers file printed by: jabs-dns-backup sudoers"
+        fi
     done
+}
+
+# -----------------------------------------------------------------------------
+# --check: a read-only report on the whole setup
+# -----------------------------------------------------------------------------
+CHECK_FAILS=0
+_ck() {  # _ck ok|warn|fail MESSAGE
+    local color="" reset=""
+    if [[ -t 1 ]]; then
+        reset=$'\033[0m'
+        case "$1" in ok) color=$'\033[32m' ;; warn) color=$'\033[33m' ;; fail) color=$'\033[31m' ;; esac
+    fi
+    printf '  %s%-4s%s  %s\n' "$color" "$1" "$reset" "$2"
+    [[ "$1" == fail ]] && CHECK_FAILS=$(( CHECK_FAILS + 1 ))
+    return 0
+}
+
+# cron_entry  →  prints the five schedule fields of this agent's cron entry, if /etc/cron.d (or CRON_DIR) has one.
+cron_entry() {
+    local file
+    for file in "${CRON_DIR:-/etc/cron.d}/jabs-dns-backup" "${CRON_DIR:-/etc/cron.d}/dns_backup"; do
+        [[ -r "$file" ]] || continue
+        awk '/^[[:space:]]*[0-9*]/ && /jabs-dns-backup|dns_backup/ {print $1, $2, $3, $4, $5; exit}' "$file"
+        return 0
+    done
+}
+
+run_checks() {
+    local problem tool host i id out line free
+    echo "dns_backup.sh ${SCRIPT_VERSION} — checking ${SCRIPT_DIR}"
+    if out="$(validate_config)"; then
+        _ck ok "settings are valid"
+    else
+        while IFS= read -r problem; do _ck fail "$problem"; done <<< "$out"
+        return 1
+    fi
+
+    for tool in ssh gzip wc sha256sum flock; do
+        if command -v "$tool" &>/dev/null; then _ck ok "${tool} found"; else _ck fail "${tool} is not installed"; fi
+    done
+    if jabs_enabled || email_enabled; then
+        if command -v python3 &>/dev/null; then _ck ok "python3 found"; else _ck fail "python3 is not installed (dashboard or email is set)"; fi
+    fi
+    if jabs_enabled; then
+        for tool in stdbuf bc; do
+            if command -v "$tool" &>/dev/null; then _ck ok "${tool} found"; else _ck fail "${tool} is not installed (dashboard progress needs it)"; fi
+        done
+    fi
+    if [[ -n "$DNS_CHECK_NAME" ]]; then
+        if command -v dig &>/dev/null; then _ck ok "dig found"; else _ck warn "dig is not installed: DNS_CHECK_NAME is not checked"; fi
+    fi
+
+    if mountpoint -q "$NAS_MOUNT"; then
+        _ck ok "NAS ${NAS_MOUNT} is mounted"
+        if [[ -w "$NAS_MOUNT" ]]; then _ck ok "NAS is writable"; else _ck fail "NAS ${NAS_MOUNT} is not writable"; fi
+        if free="$(free_gb "$NAS_MOUNT")"; then
+            if (( MIN_FREE_GB > 0 && free < MIN_FREE_GB )); then
+                _ck fail "${free} GB free on the NAS, below MIN_FREE_GB=${MIN_FREE_GB}"
+            else
+                _ck ok "${free} GB free on the NAS"
+            fi
+        fi
+    else
+        _ck fail "NAS ${NAS_MOUNT} is not mounted"
+    fi
+
+    if [[ -r "$SSH_KEY" ]]; then
+        _ck ok "SSH key ${SSH_KEY}"
+    else
+        _ck warn "no key at ${SSH_KEY}; ssh falls back to its default keys (jabs-dns-backup setup makes one)"
+    fi
+    if [[ -s "$KNOWN_HOSTS_FILE" ]]; then
+        _ck ok "host keys pinned in ${KNOWN_HOSTS_FILE}"
+    else
+        _ck fail "no pinned host keys in ${KNOWN_HOSTS_FILE}: run jabs-dns-backup setup"
+    fi
+
+    local bytes
+    for i in "${!NODE_HOSTS[@]}"; do
+        host="${NODE_HOSTS[i]}"
+        id="$(node_id "$i")"
+        if ! _ssh "$host" true 2>/dev/null; then
+            _ck fail "${id} ${host}: cannot SSH as ${SSH_USER} (key not installed, or host key not pinned)"
+            continue
+        fi
+        _ck ok "${id} ${host}: SSH works"
+        if out="$(node_sudo_missing "$host")"; then
+            _ck ok "${id} ${host}: sudo allows exactly what is needed"
+        else
+            _ck fail "${id} ${host}: sudo asks for a password to run: ${out//$'\n'/; } (jabs-dns-backup sudoers)"
+        fi
+        if node_healthy "$host"; then
+            _ck ok "${id} ${host}: ${STOP_SERVICES} active${DNS_CHECK_NAME:+, answers ${DNS_CHECK_NAME}}"
+        else
+            _ck warn "${id} ${host}: not serving now, so it could not cover for a peer"
+        fi
+        bytes="$(device_bytes "$host")"
+        if [[ -n "$bytes" ]]; then
+            _ck ok "${id} ${host}: card size readable ($(( bytes / 1000000000 )) GB)"
+        else
+            _ck warn "${id} ${host}: cannot read the size of ${SD_DEVICE}; images are only checked as gzip"
+        fi
+    done
+
+    if jabs_enabled; then
+        if [[ -z "$JABS_AGENT_KEY" ]]; then
+            _ck fail "JABS_DASHBOARD_URL is set but JABS_AGENT_KEY is empty"
+        else
+            out="$(JABS_AGENT_KEY="${JABS_AGENT_KEY}" python3 "${JABS_CLIENT}" heartbeat --server-url "${JABS_DASHBOARD_URL}" \
+                --timeout "${JABS_TIMEOUT}" --version "${JABS_AGENT_VERSION}" --agent-type "DNS Backup" \
+                ${JABS_HOSTNAME:+--hostname "${JABS_HOSTNAME}"} 2>&1)" || out="jabs_client failed to run"
+            if [[ "$out" == *"jabs_client"* ]]; then
+                _ck fail "dashboard ${JABS_DASHBOARD_URL}: ${out}"
+            else
+                _ck ok "dashboard ${JABS_DASHBOARD_URL} accepted a heartbeat"
+            fi
+        fi
+    else
+        _ck warn "dashboard reporting is off (JABS_DASHBOARD_URL is empty)"
+    fi
+    if email_enabled; then
+        _ck ok "email alerts go to ${EMAIL_TO_ADDRS} (send one with: jabs-dns-backup test-email)"
+    else
+        _ck warn "email alerts are off (EMAIL_SMTP_SERVER / EMAIL_TO_ADDRS)"
+    fi
+
+    line="$(cron_entry)"
+    if [[ -z "$line" ]]; then
+        _ck warn "no cron entry found in ${CRON_DIR:-/etc/cron.d}: nothing runs this on a schedule (deploy/install.sh --schedule)"
+    else
+        out="$(python3 "${SCRIPT_DIR}/cron_next.py" "$line" 2>/dev/null)" || out="unknown"
+        _ck ok "cron: ${line}; next run ${out}"
+        if [[ "$line" != "${JOB_CRON}" ]]; then
+            _ck warn "JOB_CRON is '${JOB_CRON}' but cron runs '${line}': the dashboard shows the wrong schedule"
+        fi
+    fi
+
+    if (( CHECK_FAILS == 0 )); then echo "All checks passed."; else echo "${CHECK_FAILS} check(s) failed."; fi
+    (( CHECK_FAILS == 0 ))
 }
 
 # -----------------------------------------------------------------------------
@@ -1031,6 +1451,8 @@ main() {
     for arg in "$@"; do
         case "$arg" in
             --dry-run) DRY_RUN=true ;;
+            --check) CHECK_ONLY=true ;;
+            --print-sudoers) PRINT_SUDOERS=true ;;
             --test-email) TEST_EMAIL=true ;;
             --help|-h) usage ;;
             *)
@@ -1040,6 +1462,21 @@ main() {
                 ;;
         esac
     done
+
+    build_ssh_opts
+
+    if "$PRINT_SUDOERS"; then
+        _EXIT_ALERT_DONE=true
+        validate_config >&2 || exit 1
+        print_sudoers
+        exit 0
+    fi
+
+    if "$CHECK_ONLY"; then
+        _EXIT_ALERT_DONE=true
+        run_checks
+        exit $?
+    fi
 
     if "$TEST_EMAIL"; then
         _EXIT_ALERT_DONE=true
@@ -1054,14 +1491,27 @@ main() {
     fi
 
     log_info "========================================================"
-    log_info "dns_backup.sh started"
+    log_info "dns_backup.sh ${SCRIPT_VERSION} started"
     "$DRY_RUN" && log_info "(dry-run mode — no files will be written)"
     log_info "========================================================"
 
-    local warning
+    local warning problems
     for warning in ${STARTUP_WARNINGS[@]+"${STARTUP_WARNINGS[@]}"}; do
         _log_write "[$(date '+%Y-%m-%d %H:%M:%S')] [WARN ] ${warning}" "$LOG_FILE"
     done
+
+    if ! problems="$(validate_config)"; then
+        die "Invalid settings in dns_backup.conf: ${problems//$'\n'/; }"
+    fi
+
+    command -v flock &>/dev/null || die "flock is not installed"
+    local lock_rc=0
+    acquire_lock || lock_rc=$?
+    case "$lock_rc" in
+        0) ;;
+        1) die "Another run is already in progress (lock ${LOCK_FILE}); this one did nothing" ;;
+        *) die "Cannot create the run lock ${LOCK_FILE}" ;;
+    esac
 
     if jabs_enabled && ! ensure_job_id; then
         log_warn "Cannot save the job id to ${JOB_ID_FILE}; dashboard reporting is disabled for this run (set JOB_ID in dns_backup.conf or make state/ writable)"
@@ -1076,35 +1526,30 @@ main() {
 
     # ── JABS — bare heartbeat ──────────────────────────────────────────────
     # No job: the dashboard just records that this agent is alive, with its
-    # version and host. Sent once per run regardless of whether either node
+    # version and host. Sent once per run regardless of whether any node
     # ends up imaging successfully. JOB_CRON (if set) is reported by
     # jabs_jobs below for the dashboard's "Next run" column.
     jabs_heartbeat
     jabs_jobs
 
-    # One ID shared by both DNS1/DNS2 nodes imaged in this invocation,
-    # distinct from each node's own run_id — lets the dashboard group both
-    # nodes into a single "job run" and use its earliest start, not either
-    # node's individually.
+    # One ID shared by all nodes imaged in this invocation, distinct from
+    # each node's own run_id — lets the dashboard group them into a single
+    # "job run" and use its earliest start, not any node's individually.
     JOB_RUN_ID="$(generate_uuid)"
 
-    if image_node "$DNS1_HOST" "DNS1"; then
-        log_info "Node ${DNS1_HOST}: image complete"
-    else
-        log_error "Node ${DNS1_HOST}: image FAILED"
-        (( ERRORS++ )) || true
-        _alert_node_failure "$DNS1_HOST" "DNS1"
-    fi
-
-    jabs_heartbeat
-
-    if image_node "$DNS2_HOST" "DNS2"; then
-        log_info "Node ${DNS2_HOST}: image complete"
-    else
-        log_error "Node ${DNS2_HOST}: image FAILED"
-        (( ERRORS++ )) || true
-        _alert_node_failure "$DNS2_HOST" "DNS2"
-    fi
+    local host id i
+    for i in "${!NODE_HOSTS[@]}"; do
+        host="${NODE_HOSTS[i]}"
+        id="$(node_id "$i")"
+        (( i > 0 )) && jabs_heartbeat
+        if image_node "$host" "$id"; then
+            log_info "Node ${host}: image complete"
+        else
+            log_error "Node ${host}: image FAILED"
+            (( ERRORS++ )) || true
+            _alert_node_failure "$host" "$id"
+        fi
+    done
 
     cleanup_old_images
 
@@ -1115,7 +1560,7 @@ main() {
         log_info "All SD image backups completed successfully"
         log_info "Log: ${LOG_FILE}"
         send_email_alert success "${JOB_NAME} completed" \
-            "Both DNS nodes (${DNS1_HOST}, ${DNS2_HOST}) were imaged successfully."
+            "All ${#NODE_HOSTS[@]} DNS nodes (${NODE_HOSTS[*]}) were imaged successfully."
     else
         log_warn "Completed with ${ERRORS} failure(s) — review log: ${LOG_FILE}"
     fi
@@ -1125,4 +1570,7 @@ main() {
     (( ERRORS == 0 ))
 }
 
-main "$@"
+# Run only when executed, so tests can source the functions.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
