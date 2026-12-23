@@ -30,9 +30,23 @@ Settings are in `dns_backup.conf` next to `dns_backup.sh` (sourced as shell code
 | `JABS_HOSTNAME` | hostname | Machine name reported to the dashboard. |
 | `JABS_TIMEOUT` | `10` | Seconds per dashboard request. |
 | `JABS_DD_PROGRESS_INTERVAL` | `30` | Seconds between progress reports while imaging. |
-| `EMAIL_SMTP_SERVER`, `EMAIL_SMTP_PORT`, `EMAIL_USE_TLS`, `EMAIL_TO_ADDRS`, `EMAIL_NOTIFY_ON_ERROR`, `EMAIL_NOTIFY_ON_SUCCESS` | see [dashboard.md](dashboard.md) | Failure emails. |
 
 Hosts, devices and service names are validated on every run (and by `check`); unsafe values stop the run before anything is touched.
+
+## Email alerts
+
+An email is sent when a node fails, a node's services could not be restarted (check it at once), preflight fails, or the run is interrupted; optionally when a run succeeds.
+
+```bash
+EMAIL_SMTP_SERVER="smtp.example.com"
+EMAIL_SMTP_PORT=587
+EMAIL_USE_TLS=true
+EMAIL_TO_ADDRS="admin@example.com,other@example.com"
+EMAIL_NOTIFY_ON_ERROR=true
+EMAIL_NOTIFY_ON_SUCCESS=false
+```
+
+Put `JABS_SMTP_USERNAME` and `JABS_SMTP_PASSWORD` in `.env`, then `sudo jabs-dns-backup test-email`. SMTP login without TLS is refused. During `--dry-run` alerts are sent with a `[DRY RUN]` prefix.
 
 ## .env
 

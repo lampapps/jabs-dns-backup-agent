@@ -1414,7 +1414,7 @@ run_checks() {
             out="$(JABS_AGENT_KEY="${JABS_AGENT_KEY}" python3 "${JABS_CLIENT}" heartbeat --server-url "${JABS_DASHBOARD_URL}" \
                 --timeout "${JABS_TIMEOUT}" --version "${JABS_AGENT_VERSION}" --agent-type "DNS Backup" \
                 ${JABS_HOSTNAME:+--hostname "${JABS_HOSTNAME}"} 2>&1)" || out="jabs_client failed to run"
-            if [[ "$out" == *"jabs_client"* ]]; then
+            if [[ "$out" == *"jabs_client"* && "$out" != "jabs_client: OK"* ]]; then
                 _ck fail "dashboard ${JABS_DASHBOARD_URL}: ${out}"
             else
                 _ck ok "dashboard ${JABS_DASHBOARD_URL} accepted a heartbeat"

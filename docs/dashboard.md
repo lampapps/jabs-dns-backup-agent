@@ -1,10 +1,17 @@
 # Dashboard integration (optional)
 
-The agent works without a dashboard; a reporting failure is logged as a `WARN` and never changes the result. It works with dashboard 1.x and talks only to its `/api/v2/` endpoints (see the dashboard's `docs/AGENTS_API_GUIDE.md`).
+The agent works without a dashboard; a reporting failure is logged as a `WARN` and never changes the result. It works with jabs-dashboard 1.x and talks only to its `/api/v2/` endpoints (see the dashboard's `docs/AGENTS_API_GUIDE.md`).
 
 ## Register
 
 On the dashboard host (the key is printed once):
+
+```bash
+jabs-dashboard
+```
+Tab 1 - Agents -> Add
+
+or by CLI
 
 ```bash
 .venv/bin/python -m app agent add DNS --host <this workstation>
@@ -16,7 +23,7 @@ The second command matters: the agent only talks to the dashboard while it runs,
 Then in `.env`:
 
 ```bash
-JABS_DASHBOARD_URL="https://<server>:5002"
+JABS_DASHBOARD_URL="https://<server>:5000"
 JABS_AGENT_KEY="..."
 ```
 
@@ -28,17 +35,4 @@ JABS_AGENT_KEY="..."
 - A bare heartbeat at the start and between the nodes.
 - Every deleted image as purged. Dashboard run history follows its own `retention.runs_days`.
 
-## Email alerts
 
-Independent of the dashboard. An email is sent when a node fails, a node's services could not be restarted (check it at once), preflight fails, or the run is interrupted; optionally when a run succeeds.
-
-```bash
-EMAIL_SMTP_SERVER="smtp.example.com"
-EMAIL_SMTP_PORT=587
-EMAIL_USE_TLS=true
-EMAIL_TO_ADDRS="admin@example.com,other@example.com"
-EMAIL_NOTIFY_ON_ERROR=true
-EMAIL_NOTIFY_ON_SUCCESS=false
-```
-
-Put `JABS_SMTP_USERNAME` and `JABS_SMTP_PASSWORD` in `.env`, then `sudo jabs-dns-backup test-email`. SMTP login without TLS is refused. During `--dry-run` alerts are sent with a `[DRY RUN]` prefix.
