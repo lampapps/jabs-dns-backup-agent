@@ -157,6 +157,19 @@ class ScriptTests(unittest.TestCase):
         self.assertTrue(os.path.exists(final))
         self.assertFalse(os.path.exists(final + ".sha256"))
 
+    def test_progress_lines_never_end_up_in_the_image(self):
+        self.fake("ssh", 'printf "DISKDATA"; for n in 1 2 3; do '
+                         'echo "${n}048576 bytes (1.0 MB, 1.0 MiB) copied, 1 s, 1.0 MB/s" >&2; sleep 0.1; done; '
+                         'printf "MOREDATA"')
+        image = os.path.join(self.dir, "out.img.gz")
+        out = self.bash(f'SSH_OPTS=(); JABS_DASHBOARD_URL=http://x; JABS_DD_PROGRESS_INTERVAL=0\n'
+                        f'log_info() {{ echo "LOG $*"; }}; jabs_event() {{ :; }}\n'
+                        f'stream_image h run job DNS1 {image}; echo rc=$?').stdout
+        self.assertIn("rc=0", out)
+        self.assertIn("LOG Imaging DNS1: 1048576 bytes copied", out)
+        data = subprocess.run(["gzip", "-dc", image], capture_output=True, check=True).stdout
+        self.assertEqual(data, b"DISKDATAMOREDATA")
+
     def test_the_card_size_comes_from_sysfs_sectors(self):
         self.fake("ssh", 'echo 100 ')
         self.assertEqual(self.bash("SSH_OPTS=(); device_bytes h").stdout, "51200")

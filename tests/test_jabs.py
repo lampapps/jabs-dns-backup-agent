@@ -525,7 +525,7 @@ jabs_purge() {{ echo "PURGE $*" >> "$CALLS"; }}
 class TmpFileUmaskTests(unittest.TestCase):
     def test_the_image_is_written_under_umask_077_and_restored_after(self):
         text = open(SCRIPT, encoding="utf-8").read()
-        before, _, after = text.partition("umask 077\n        if jabs_enabled; then")
+        before, _, after = text.partition('umask 077\n        stream_image "$host"')
         self.assertTrue(after, "umask 077 must precede the imaging pipeline")
         self.assertIn('umask "$old_umask"', after.split('if "$dd_ok"; then')[0])
 

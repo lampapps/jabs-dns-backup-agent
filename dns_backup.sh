@@ -871,6 +871,24 @@ watch_dd_progress() {
     done
 }
 
+# stream_image HOST RUN_ID JOB_NAME TARGET_ID FILE  →  streams the node's card through gzip into FILE; fails when
+# ssh or gzip does. With a dashboard, dd's progress is watched and reported meanwhile. The watcher is started after
+# the pipe to gzip is set up, so its stdout would be the image: it writes to the saved original stdout instead.
+stream_image() {
+    local host="$1" run_id="$2" job_name="$3" target_id="$4" file="$5" out_fd rc=0
+    if jabs_enabled; then
+        exec {out_fd}>&1
+        _ssh "$host" "sudo -n ${REMOTE_DD} if=${SD_DEVICE} bs=4M status=progress" \
+            2> >(stdbuf -oL tr '\r' '\n' | watch_dd_progress "${run_id}" "${job_name}" "${target_id}" >&"${out_fd}") \
+            | gzip > "$file" || rc=1
+        wait
+        exec {out_fd}>&-
+    else
+        _ssh "$host" "sudo -n ${REMOTE_DD} if=${SD_DEVICE} bs=4M 2>/dev/null" | gzip > "$file" || rc=1
+    fi
+    return "$rc"
+}
+
 # -----------------------------------------------------------------------------
 # Image integrity
 # -----------------------------------------------------------------------------
@@ -1028,18 +1046,7 @@ image_node() {
         local old_umask
         old_umask="$(umask)"
         umask 077
-        if jabs_enabled; then
-            if _ssh "$host" "sudo -n ${REMOTE_DD} if=${SD_DEVICE} bs=4M status=progress" \
-                    2> >(stdbuf -oL tr '\r' '\n' | watch_dd_progress "${run_id}" "${job_name}" "${target_id}") \
-                    | gzip > "$tmp_file"; then
-                dd_ok=true
-            fi
-            wait
-        else
-            if _ssh "$host" "sudo -n ${REMOTE_DD} if=${SD_DEVICE} bs=4M 2>/dev/null" | gzip > "$tmp_file"; then
-                dd_ok=true
-            fi
-        fi
+        stream_image "$host" "$run_id" "$job_name" "$target_id" "$tmp_file" && dd_ok=true
         umask "$old_umask"
         if "$dd_ok"; then
             # Checked and moved into place once the node's services are back (reading it takes a while).
