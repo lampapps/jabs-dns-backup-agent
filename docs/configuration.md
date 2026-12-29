@@ -20,6 +20,7 @@ Settings are in `dns_backup.conf` next to `dns_backup.sh` (sourced as shell code
 | `NAS_MOUNT` | `/mnt/nas-unas` | NAS mount point; must be a mount and writable. |
 | `BACKUP_BASE_DIR` | `/mnt/nas-unas/backups` | Images go to `BACKUP_BASE_DIR/<node>/sd_image_<timestamp>.img.gz`. |
 | `VERIFY_IMAGE` | `true` | Decompress each finished image and compare its size with the card; write a `.sha256` file beside it. A bad image is deleted and the node reported as failed. |
+| `QUIESCE_NODE` | `true` | Flush the node's card and remount it read-only while it is copied, then read-write again, so the image holds clean filesystems (see [how-it-works.md](how-it-works.md)). Needs the helper `setup` installs on each node. `false` copies the live card (only crash-consistent). |
 | `IMAGE_RETENTION_DAYS` | `90` | Delete images older than this (0 = keep forever). |
 | `IMAGE_KEEP_MIN` | `2` | Never delete the newest N images of a node, even if they are old. |
 | `IMAGE_KEEP_COUNT` | `0` | Keep at most this many images per node (0 = no limit). |

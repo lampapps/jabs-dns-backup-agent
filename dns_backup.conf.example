@@ -119,6 +119,13 @@ BACKUP_BASE_DIR="/mnt/nas-unas/backups"
 # .sha256 file beside it.
 #VERIFY_IMAGE=true
 
+# Before each image, flush the node's card and remount it read-only, then
+# read-write again afterwards, so the image holds clean filesystems instead
+# of a live, mounted one. Needs the helper that `jabs-dns-backup setup`
+# installs on each node. The image's filesystems are checked for this when
+# VERIFY_IMAGE=true. false images the live card (crash-consistent only).
+#QUIESCE_NODE=true
+
 # Retention: always keep the newest N images of a node, and cap the count
 # per node (0 = no cap). IMAGE_RETENTION_DAYS applies to the rest.
 #IMAGE_KEEP_MIN=2

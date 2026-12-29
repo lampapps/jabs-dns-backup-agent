@@ -1,4 +1,6 @@
 """dns_backup.sh's setup, safety and integrity helpers, run in bash from a temporary copy of the script."""
+import gzip
+import hashlib
 import os
 import shutil
 import subprocess
@@ -19,8 +21,10 @@ class ScriptTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = self.tmp.name
-        for name in ("dns_backup.sh", "VERSION"):
+        for name in ("dns_backup.sh", "VERSION", "image_check.py"):
             shutil.copy(os.path.join(ROOT, name), self.dir)
+        os.mkdir(os.path.join(self.dir, "node"))
+        shutil.copy(os.path.join(ROOT, "node", "jabs-dns-quiesce"), os.path.join(self.dir, "node"))
         self.bin = os.path.join(self.dir, "bin")
         os.mkdir(self.bin)
 
@@ -47,10 +51,10 @@ class ScriptTests(unittest.TestCase):
 
     def test_bad_settings_are_each_reported(self):
         conf = ('NODES="-oProxyCommand=x d2 d2"\nSD_DEVICE="/dev/x;reboot"\nSTOP_SERVICES="a b;c"\nREJOIN_WAIT=soon\n'
-                'SSH_USER="Bad User"\nVERIFY_IMAGE=maybe\n')
+                'SSH_USER="Bad User"\nVERIFY_IMAGE=maybe\nQUIESCE_NODE=perhaps\n')
         out = self.bash("validate_config; echo rc=$?", conf).stdout
         for text in ("node host '-oProxyCommand=x'", "'d2' is listed twice", "SD_DEVICE", "service 'b;c'", "REJOIN_WAIT",
-                     "SSH_USER", "VERIFY_IMAGE", "rc=1"):
+                     "SSH_USER", "VERIFY_IMAGE", "QUIESCE_NODE", "rc=1"):
             self.assertIn(text, out)
 
     def test_two_nodes_are_required(self):
@@ -69,9 +73,16 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("/usr/bin/dd if\\=/dev/mmcblk0 bs\\=4M, \\", out)
         self.assertIn("/usr/bin/dd if\\=/dev/mmcblk0 bs\\=4M status\\=progress, \\", out)
         self.assertIn("/usr/bin/systemctl stop keepalived, \\", out)
-        self.assertIn("/usr/bin/systemctl start dns\n", out)
+        self.assertIn("/usr/bin/systemctl start dns, \\", out)
         self.assertTrue(out.rstrip().endswith("pi ALL=(root) NOPASSWD: JABS_DNS_BACKUP"))
         self.assertNotRegex(out, r"/usr/bin/(dd|systemctl)[,\s]*\\?\n")
+
+    def test_the_sudoers_file_allows_the_read_only_helper_unless_quiescing_is_off(self):
+        out = self.bash("print_sudoers", 'STOP_SERVICES="dns"\n').stdout
+        self.assertIn("/usr/local/sbin/jabs-dns-quiesce ro, \\", out)
+        self.assertIn("/usr/local/sbin/jabs-dns-quiesce rw\n", out)
+        out = self.bash("print_sudoers", 'STOP_SERVICES="dns"\nQUIESCE_NODE=false\n').stdout
+        self.assertNotIn("quiesce", out)
 
     def test_the_script_prints_the_sudoers_file_and_exits(self):
         result = subprocess.run(["bash", os.path.join(self.dir, "dns_backup.sh"), "--print-sudoers"],
@@ -169,6 +180,126 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("LOG Imaging DNS1: 1048576 bytes copied", out)
         data = subprocess.run(["gzip", "-dc", image], capture_output=True, check=True).stdout
         self.assertEqual(data, b"DISKDATAMOREDATA")
+
+    # ---- clean filesystems ----------------------------------------------------------------------------------
+    def make_disk(self, recover, name="disk.img.gz"):
+        data = bytearray(1024 * 1024)
+        data[446 + 4] = 0x83
+        data[446 + 8:446 + 16] = (2048).to_bytes(4, "little") + (1024).to_bytes(4, "little")
+        data[510:512] = b"\x55\xaa"
+        offset = 2048 * 512 + 1024
+        data = data.ljust(offset + 1024, b"\0")
+        data[offset + 56:offset + 58] = (0xEF53).to_bytes(2, "little")
+        data[offset + 96:offset + 100] = (0x4 if recover else 0).to_bytes(4, "little")
+        path = os.path.join(self.dir, name)
+        with gzip.open(path, "wb") as handle:
+            handle.write(bytes(data))
+        return path, len(data)
+
+    def test_an_image_whose_journal_needs_recovery_is_refused_when_the_card_was_quiesced(self):
+        image, size = self.make_disk(True, "x.tmp")
+        final = os.path.join(self.dir, "sd_image_1.img.gz")
+        out = self.bash(f'LAST_ERROR=""; finalize_image {image} {final} {size}; echo "rc=$?"; echo "$LAST_ERROR"').stdout
+        self.assertIn("rc=1", out)
+        self.assertIn("journal needs recovery", out)
+        self.assertFalse(os.path.exists(image) or os.path.exists(final))
+
+    def test_a_clean_image_is_accepted_and_a_live_one_only_warned_about_without_quiescing(self):
+        image, size = self.make_disk(False, "x.tmp")
+        final = os.path.join(self.dir, "sd_image_1.img.gz")
+        self.assertIn("rc=0", self.bash(f"finalize_image {image} {final} {size}; echo rc=$?").stdout)
+        image, size = self.make_disk(True, "y.tmp")
+        final = os.path.join(self.dir, "sd_image_2.img.gz")
+        out = self.bash(f"finalize_image {image} {final} {size}; echo rc=$?", "QUIESCE_NODE=false\n").stdout
+        self.assertIn("WARN", out)
+        self.assertIn("rc=0", out)
+        self.assertTrue(os.path.exists(final))
+
+    def test_an_image_that_cannot_be_examined_is_warned_about_not_failed(self):
+        image = self.make_image("z" * 500, "x.tmp")
+        final = os.path.join(self.dir, "sd_image_1.img.gz")
+        out = self.bash(f"finalize_image {image} {final} 500; echo rc=$?").stdout
+        self.assertIn("WARN Could not check the filesystems", out)
+        self.assertIn("rc=0", out)
+
+    # ---- read-only card -------------------------------------------------------------------------------------
+    def fake_ssh(self, fail_on=""):
+        self.fake("ssh", f'echo "$*" >> "{self.dir}/calls"\n[[ -n "{fail_on}" && "$*" == *"{fail_on}"* ]] && '
+                         f'{{ echo "boom" >&2; exit 1; }}\necho fine')
+        return os.path.join(self.dir, "calls")
+
+    def calls(self):
+        path = os.path.join(self.dir, "calls")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as handle:
+            return handle.read().splitlines()
+
+    def test_quiesce_and_resume_run_the_helper_and_track_the_node(self):
+        self.fake_ssh()
+        out = self.bash('SSH_OPTS=(); quiesce_node h; echo "rc=$? q=$_TRAP_QUIESCED"; resume_node; echo "rc=$? q=$_TRAP_QUIESCED"').stdout
+        self.assertIn("rc=0 q=h", out)
+        self.assertIn("rc=0 q=\n", out + "\n")
+        calls = self.calls()
+        self.assertTrue(calls[0].endswith("sudo -n /usr/local/sbin/jabs-dns-quiesce ro"), calls)
+        self.assertTrue(calls[1].endswith("sudo -n /usr/local/sbin/jabs-dns-quiesce rw"), calls)
+
+    def test_a_card_that_cannot_go_read_only_fails_but_is_still_resumed(self):
+        self.fake_ssh(fail_on=" ro")
+        out = self.bash('SSH_OPTS=(); LAST_ERROR=""; quiesce_node h; echo "rc=$? q=$_TRAP_QUIESCED"; echo "$LAST_ERROR"').stdout
+        self.assertIn("rc=1 q=h", out)
+        self.assertIn("so it was not imaged", out)
+        self.assertIn("ERROR Could not make the card on h read-only: boom", out)
+
+    def test_resume_retries_then_reports_a_card_left_read_only(self):
+        self.fake_ssh(fail_on=" rw")
+        out = self.bash('SSH_OPTS=(); QUIESCE_RETRY_WAIT=0; LAST_ERROR=""; _TRAP_QUIESCED=h; resume_node; echo "rc=$?"; '
+                        'echo "q=$_TRAP_QUIESCED"; echo "$LAST_ERROR"').stdout
+        self.assertEqual(len(self.calls()), 3)
+        self.assertIn("rc=1", out)
+        self.assertIn("q=\n", out + "\n")
+        self.assertIn("still read-only", out)
+
+    def test_nothing_is_run_when_quiescing_is_off_or_in_a_dry_run(self):
+        self.fake_ssh()
+        self.bash("SSH_OPTS=(); quiesce_node h; resume_node", "QUIESCE_NODE=false\n")
+        self.bash("SSH_OPTS=(); DRY_RUN=true; quiesce_node h; resume_node")
+        self.assertEqual(self.calls(), [])
+
+    def image_node_flow(self, fail_on=""):
+        """image_node for one node against a fake ssh that logs each command and answers dd with data."""
+        self.fake("ssh", f'echo "$*" >> "{self.dir}/calls"\n'
+                         f'[[ -n "{fail_on}" && "$*" == *"{fail_on}"* ]] && exit 1\n'
+                         '[[ "$*" == *"dd if="* ]] && printf DATA\n[[ "$*" == *"cat /sys"* ]] && echo 8\nexit 0')
+        conf = (f'NODES="n1 n2"\nBACKUP_BASE_DIR={self.dir}/nas\nFAILOVER_WAIT=0\nREJOIN_WAIT=0\nPEER_WAIT_SECONDS=0\n'
+                'VERIFY_IMAGE=false\nSTOP_SERVICES="dns caddy"\n')
+        result = self.bash('SSH_OPTS=(); LAST_ERROR=""; image_node n1 DNS1; echo "rc=$?"; echo "$LAST_ERROR"', conf)
+        return result.stdout, [line.split()[-1] if "dd if" not in line else "dd" for line in self.calls()
+                               if "is-active" not in line and "cat /sys" not in line]
+
+    def test_the_card_is_read_only_only_while_it_is_copied(self):
+        out, steps = self.image_node_flow()
+        self.assertIn("rc=0", out)
+        self.assertEqual(steps, ["dns", "caddy", "ro", "dd", "rw", "caddy", "dns"])
+
+    def test_a_card_that_stays_writable_is_not_imaged_and_the_services_come_back(self):
+        out, steps = self.image_node_flow(fail_on=" ro")
+        self.assertIn("rc=1", out)
+        self.assertNotIn("dd", steps)
+        self.assertEqual(steps, ["dns", "caddy", "ro", "rw", "caddy", "dns"])
+        self.assertIn("so it was not imaged", out)
+
+    def test_the_exit_trap_puts_an_interrupted_card_back_read_write(self):
+        self.fake_ssh()
+        self.bash("SSH_OPTS=(); _EXIT_ALERT_DONE=true; _TRAP_QUIESCED=h")
+        self.assertTrue(self.calls()[-1].endswith("jabs-dns-quiesce rw"), self.calls())
+
+    def test_the_helper_on_a_node_is_current_outdated_or_missing(self):
+        with open(os.path.join(self.dir, "node", "jabs-dns-quiesce"), "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+        for reply, expected in ((f"{digest}  -", "current"), ("0" * 64 + "  -", "outdated"), ("", "missing")):
+            self.fake("ssh", f'echo "{reply}"')
+            self.assertEqual(self.bash("SSH_OPTS=(); node_helper_state h").stdout, expected + "\n")
 
     def test_the_card_size_comes_from_sysfs_sectors(self):
         self.fake("ssh", 'echo 100 ')

@@ -1,0 +1,113 @@
+#!/bin/sh
+# jabs-dns-quiesce ro|rw
+#
+# Installed on each DNS node as /usr/local/sbin/jabs-dns-quiesce by `jabs-dns-backup setup`, and run only through
+# sudo by the backup agent (the sudoers rule allows exactly `ro` and `rw`).
+#
+#   ro  flushes everything to the card and remounts every read-write block-device filesystem read-only, so the
+#       agent can copy a card whose filesystems are clean (no journal to replay). A normal remount is tried first;
+#       when files are still open for writing, the kernel's emergency remount (SysRq u) does it.
+#   rw  puts back what `ro` remounted.
+#
+# `ro` also arms a timer that runs `rw` after WATCHDOG seconds, so a node whose backup run died stays read-only
+# for hours at most, even when nobody can log in.
+set -u
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+SELF=/usr/local/sbin/jabs-dns-quiesce
+MOUNTS=/proc/mounts
+SYSRQ=/proc/sysrq-trigger
+STATE=/run/jabs-dns-quiesce.mounts
+WATCHDOG_UNIT=jabs-dns-quiesce-watchdog
+WATCHDOG=10800
+WAIT=30
+WANT_UID=0
+
+# block_mounts rw|ro  ->  mount points (as written in /proc/mounts) of /dev/* filesystems mounted with that option
+block_mounts() {
+    awk -v want="$1" '$1 ~ /^\/dev\// { n = split($4, o, ","); for (i = 1; i <= n; i++) if (o[i] == want) { print $2; break } }' "$MOUNTS"
+}
+
+# still_rw  ->  the mount points recorded by `ro` that are still read-write
+still_rw() {
+    block_mounts rw | grep -Fxf "$STATE"
+}
+
+unescape() {
+    printf '%b' "$1"
+}
+
+arm_watchdog() {
+    systemctl stop "${WATCHDOG_UNIT}.timer" >/dev/null 2>&1
+    systemd-run --quiet --unit="$WATCHDOG_UNIT" --on-active="$WATCHDOG" "$SELF" rw \
+        || echo "warning: could not arm the ${WATCHDOG}s watchdog; run '${SELF} rw' if the backup run dies" >&2
+}
+
+disarm_watchdog() {
+    systemctl stop "${WATCHDOG_UNIT}.timer" >/dev/null 2>&1
+    return 0
+}
+
+ro() {
+    now="$(block_mounts rw)"
+    if [ -z "$now" ]; then
+        echo "nothing is mounted read-write"
+        return 0
+    fi
+    if ! { cat "$STATE" 2>/dev/null; printf '%s\n' "$now"; } | sort -u > "${STATE}.tmp" || ! mv "${STATE}.tmp" "$STATE"; then
+        echo "cannot write ${STATE}" >&2
+        return 1
+    fi
+    arm_watchdog
+    sync
+    printf '%s\n' "$now" | sort -r | while IFS= read -r mp; do
+        mount -o remount,ro "$(unescape "$mp")" >/dev/null 2>&1
+    done
+    left="$(still_rw)"
+    if [ -n "$left" ]; then
+        echo "files are open for writing; using the kernel's emergency remount"
+        sync
+        echo u > "$SYSRQ" || echo "cannot write to ${SYSRQ}" >&2
+        i=0
+        while [ "$i" -lt "$WAIT" ]; do
+            left="$(still_rw)"
+            [ -z "$left" ] && break
+            sleep 1
+            i=$((i + 1))
+        done
+    fi
+    if [ -n "$left" ]; then
+        echo "still read-write: $(echo "$left" | tr '\n' ' ')(kernel.sysrq may not allow the remount)" >&2
+        return 1
+    fi
+    echo "read-only: $(sort "$STATE" | tr '\n' ' ')"
+}
+
+rw() {
+    if [ ! -s "$STATE" ]; then
+        echo "nothing to undo"
+        disarm_watchdog
+        return 0
+    fi
+    failed=""
+    while IFS= read -r mp; do
+        mount -o remount,rw "$(unescape "$mp")" || failed="${failed}${mp} "
+    done < "$STATE"
+    disarm_watchdog
+    if [ -n "$failed" ]; then
+        echo "could not remount read-write: ${failed}" >&2
+        return 1
+    fi
+    rm -f "$STATE"
+    echo "read-write again"
+}
+
+if [ "$(id -u)" != "$WANT_UID" ]; then
+    echo "run as root (through sudo)" >&2
+    exit 1
+fi
+case "${1:-}" in
+    ro) ro ;;
+    rw) rw ;;
+    *) echo "usage: ${0##*/} ro|rw" >&2; exit 2 ;;
+esac

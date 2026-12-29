@@ -71,6 +71,9 @@ PEER_WAIT_SECONDS="${PEER_WAIT_SECONDS:-120}"
 # After each image: read it back (gzip) and compare its size with the card's, then write <image>.sha256.
 VERIFY_IMAGE="${VERIFY_IMAGE:-true}"
 
+# Before each image, flush the node's card and remount it read-only (through the helper `setup` installs), and
+# remount it read-write after. A card copied while mounted read-write is only crash-consistent; false skips this.
+QUIESCE_NODE="${QUIESCE_NODE:-true}"
 # NAS mount point — must be mounted and writable on this workstation
 NAS_MOUNT="${NAS_MOUNT:-/mnt/nas-unas}"
 BACKUP_BASE_DIR="${BACKUP_BASE_DIR:-${NAS_MOUNT}/backups}"
@@ -245,6 +248,8 @@ readonly LOCK_FILE="${STATE_DIR}/lock"
 # The only commands the nodes' sudo rule allows (see print_sudoers); the script runs them by these exact paths.
 readonly REMOTE_DD="/usr/bin/dd"
 readonly REMOTE_SYSTEMCTL="/usr/bin/systemctl"
+readonly REMOTE_QUIESCE="/usr/local/sbin/jabs-dns-quiesce"
+readonly QUIESCE_HELPER="${SCRIPT_DIR}/node/jabs-dns-quiesce"
 
 # Logs live locally next to the script (same style as the other JABS agents),
 # not on the NAS alongside the images. Old logs are pruned in
@@ -271,6 +276,9 @@ _TRAP_NODE=""
 _TRAP_SERVICES_STOPPED=false
 # The services a stop was attempted for on that node (in stop order), so a partial stop restarts only those.
 _STOPPED_SERVICES=()
+# The node whose card was asked to go read-only and has not been put back read-write yet (empty: none), so the EXIT
+# trap undoes it even when the script is interrupted.
+_TRAP_QUIESCED=""
 
 # In-flight job tracking, set by image_node() around each node's imaging
 # run, cleared once that node's job is finalized. Lets the EXIT trap report
@@ -392,13 +400,14 @@ validate_config() {
         [[ "${!name}" =~ ^[0-9]+$ ]] || _bad "${name} '${!name}' is not a whole number"
     done
     [[ "$VERIFY_IMAGE" == true || "$VERIFY_IMAGE" == false ]] || _bad "VERIFY_IMAGE must be true or false"
+    [[ "$QUIESCE_NODE" == true || "$QUIESCE_NODE" == false ]] || _bad "QUIESCE_NODE must be true or false"
     [[ -z "$DNS_CHECK_NAME" || "$DNS_CHECK_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || _bad "DNS_CHECK_NAME has unsupported characters"
     [[ "$NAS_MOUNT" == /* && "$BACKUP_BASE_DIR" == /* ]] || _bad "NAS_MOUNT and BACKUP_BASE_DIR must be absolute paths"
     return "$bad"
 }
 
 # sudo_commands  →  prints the commands the nodes must allow without a password, one per line: reading the card,
-# and stopping and starting each service. Nothing else is needed.
+# stopping and starting each service and, unless QUIESCE_NODE=false, the read-only helper. Nothing else is needed.
 sudo_commands() {
     local svc
     echo "${REMOTE_DD} if=${SD_DEVICE} bs=4M"
@@ -407,12 +416,16 @@ sudo_commands() {
         echo "${REMOTE_SYSTEMCTL} stop ${svc}"
         echo "${REMOTE_SYSTEMCTL} start ${svc}"
     done
+    if [[ "$QUIESCE_NODE" == true ]]; then
+        echo "${REMOTE_QUIESCE} ro"
+        echo "${REMOTE_QUIESCE} rw"
+    fi
 }
 
 # print_sudoers  →  prints the sudoers.d file for the nodes. sudoers wants `=` escaped in command arguments.
 print_sudoers() {
     local cmd first=true
-    echo "# JABS DNS backup: image the SD card and stop or start the DNS services, nothing else."
+    echo "# JABS DNS backup: image the SD card, stop or start the DNS services and flush the card read-only, nothing else."
     echo "Cmnd_Alias JABS_DNS_BACKUP = \\"
     while IFS= read -r cmd; do
         "$first" || echo ", \\"
@@ -433,6 +446,21 @@ node_sudo_missing() {
         fi
     done < <(sudo_commands)
     return "$rc"
+}
+
+# node_helper_state HOST  →  prints whether HOST has this agent's read-only helper: current, outdated (a different
+# version is installed) or missing.
+node_helper_state() {
+    local host="$1" want have
+    want="$(sha256sum < "$QUIESCE_HELPER" 2>/dev/null | cut -d' ' -f1)"
+    have="$(_ssh "$host" "sha256sum < ${REMOTE_QUIESCE}" 2>/dev/null | cut -d' ' -f1)"
+    if [[ -z "$have" ]]; then
+        echo missing
+    elif [[ "$have" == "$want" ]]; then
+        echo current
+    else
+        echo outdated
+    fi
 }
 
 # node_healthy HOST  →  succeeds when every STOP_SERVICES unit is active on HOST and, when DNS_CHECK_NAME is set
@@ -551,12 +579,55 @@ start_services() {
     fi
 }
 
+# quiesce_node HOST  →  flushes HOST's card and remounts it read-only (unless QUIESCE_NODE=false), so the image
+# holds clean filesystems. Fails when it cannot; call resume_node afterwards either way.
+quiesce_node() {
+    local host="$1" out
+    [[ "$QUIESCE_NODE" == true ]] || return 0
+    if "$DRY_RUN"; then
+        log_info "[DRY RUN] Would flush ${host} and remount its card read-only"
+        return 0
+    fi
+    log_info "Flushing ${host} and remounting its card read-only ..."
+    _TRAP_QUIESCED="$host"
+    if ! out="$(_ssh "$host" "sudo -n ${REMOTE_QUIESCE} ro" 2>&1)"; then
+        log_error "Could not make the card on ${host} read-only: ${out//$'\n'/ }"
+        _note_error "could not make the card on ${host} read-only, so it was not imaged (is ${REMOTE_QUIESCE} installed? run jabs-dns-backup setup)"
+        return 1
+    fi
+    log_info "  ${out//$'\n'/ }"
+}
+
+# resume_node  →  remounts the card read-write on the node quiesce_node was run for (retried a few times); does
+# nothing when none is read-only. Fails when the card stays read-only: the node's own watchdog then does it later.
+resume_node() {
+    local host="$_TRAP_QUIESCED" out try
+    [[ -n "$host" ]] || return 0
+    log_info "Remounting the card on ${host} read-write ..."
+    for try in 1 2 3; do
+        if out="$(_ssh "$host" "sudo -n ${REMOTE_QUIESCE} rw" 2>&1)"; then
+            _TRAP_QUIESCED=""
+            log_info "  ${out//$'\n'/ }"
+            return 0
+        fi
+        (( try < 3 )) && sleep "${QUIESCE_RETRY_WAIT:-5}"
+    done
+    _TRAP_QUIESCED=""
+    log_error "Could not remount the card on ${host} read-write: ${out//$'\n'/ }"
+    _note_error "the card on ${host} is still read-only (it remounts itself within 3 hours, or run: sudo ${REMOTE_QUIESCE} rw)"
+    return 1
+}
+
 # -----------------------------------------------------------------------------
 # Cleanup trap — ensures services are restarted if the script is interrupted
 # -----------------------------------------------------------------------------
 _cleanup() {
     local rc=$?
     local stopped_node="" restart_failed=false
+    if [[ -n "$_TRAP_QUIESCED" ]]; then
+        log_warn "Script interrupted — remounting the card on ${_TRAP_QUIESCED} read-write"
+        resume_node || restart_failed=true
+    fi
     if "$_TRAP_SERVICES_STOPPED" && [[ -n "$_TRAP_NODE" ]]; then
         stopped_node="$_TRAP_NODE"
         log_warn "Script interrupted — restarting services on ${_TRAP_NODE}"
@@ -920,6 +991,27 @@ verify_image() {
     return 0
 }
 
+# check_filesystems FILE  →  reads the ext filesystems' state out of the image (image_check.py). One that needs journal
+# recovery was copied while mounted read-write: that fails when QUIESCE_NODE=true and only warns otherwise. An image
+# that cannot be examined (no python3, no ext partition) is warned about, not failed.
+check_filesystems() {
+    local file="$1" note rc=0
+    note="$(python3 "${SCRIPT_DIR}/image_check.py" "$file" 2>&1)" || rc=$?
+    case "$rc" in
+        0) log_info "Filesystems in the image: ${note}" ;;
+        1)
+            if [[ "$QUIESCE_NODE" == true ]]; then
+                log_error "Image check failed: ${note}"
+                _note_error "image check failed: ${note}"
+                return 1
+            fi
+            log_warn "${note} (expected with QUIESCE_NODE=false: the image is only crash-consistent)"
+            ;;
+        *) log_warn "Could not check the filesystems in the image: ${note}" ;;
+    esac
+    return 0
+}
+
 # finalize_image TMP FINAL [EXPECTED_BYTES]  →  verifies TMP (unless VERIFY_IMAGE=false), moves it to FINAL, makes
 # it mode 600 and writes FINAL.sha256. Fails, leaving nothing at FINAL, when the check does not pass.
 finalize_image() {
@@ -933,6 +1025,7 @@ finalize_image() {
             return 1
         fi
         [[ -n "$expected" ]] || log_warn "The card's size is unknown, so only the gzip stream was checked"
+        check_filesystems "$tmp" || { rm -f "$tmp"; return 1; }
     fi
     mv -- "$tmp" "$final" || { _note_error "cannot move the image into place"; return 1; }
     chmod 600 "$final"
@@ -1031,14 +1124,21 @@ image_node() {
     log_info "Waiting ${FAILOVER_WAIT}s for keepalived VIP failover to peer ..."
     "$DRY_RUN" || sleep "$FAILOVER_WAIT"
 
-    log_info "Starting SD card image — this will take a while ..."
     local imaging_failed=false image_pending=false tmp_file="${outfile}.tmp"
     local image_start_epoch
     image_start_epoch="$(date +%s)"
 
-    _start_progress_heartbeat "${run_id}" "${host}" "${target_id}" "${target_label}" "${image_start_epoch}"
+    # A card that cannot be made read-only is not imaged: the copy would only be crash-consistent.
+    quiesce_node "$host" || imaging_failed=true
 
-    if "$DRY_RUN"; then
+    if ! "$imaging_failed"; then
+        log_info "Starting SD card image — this will take a while ..."
+        _start_progress_heartbeat "${run_id}" "${host}" "${target_id}" "${target_label}" "${image_start_epoch}"
+    fi
+
+    if "$imaging_failed"; then
+        :
+    elif "$DRY_RUN"; then
         log_info "[DRY RUN] Would run: ssh ${SSH_USER}@${host} 'sudo -n ${REMOTE_DD} if=${SD_DEVICE} bs=4M 2>/dev/null' | gzip > ${outfile}"
     else
         local dd_ok=false
@@ -1062,6 +1162,7 @@ image_node() {
     _stop_progress_heartbeat
 
     local services_failed=false
+    resume_node || services_failed=true
     start_services "$host" || services_failed=true
 
     if "$image_pending"; then
@@ -1350,8 +1451,8 @@ run_checks() {
     for tool in ssh gzip wc sha256sum flock; do
         if command -v "$tool" &>/dev/null; then _ck ok "${tool} found"; else _ck fail "${tool} is not installed"; fi
     done
-    if jabs_enabled || email_enabled; then
-        if command -v python3 &>/dev/null; then _ck ok "python3 found"; else _ck fail "python3 is not installed (dashboard or email is set)"; fi
+    if jabs_enabled || email_enabled || [[ "$VERIFY_IMAGE" == true ]]; then
+        if command -v python3 &>/dev/null; then _ck ok "python3 found"; else _ck fail "python3 is not installed (dashboard, email or image checks need it)"; fi
     fi
     if jabs_enabled; then
         for tool in stdbuf bc; do
@@ -1400,6 +1501,13 @@ run_checks() {
             _ck ok "${id} ${host}: sudo allows exactly what is needed"
         else
             _ck fail "${id} ${host}: sudo asks for a password to run: ${out//$'\n'/; } (jabs-dns-backup sudoers)"
+        fi
+        if [[ "$QUIESCE_NODE" == true ]]; then
+            case "$(node_helper_state "$host")" in
+                current) _ck ok "${id} ${host}: read-only helper ${REMOTE_QUIESCE} is installed" ;;
+                outdated) _ck fail "${id} ${host}: ${REMOTE_QUIESCE} is not this version's (jabs-dns-backup setup)" ;;
+                *) _ck fail "${id} ${host}: ${REMOTE_QUIESCE} is missing (jabs-dns-backup setup, or QUIESCE_NODE=false)" ;;
+            esac
         fi
         if node_healthy "$host"; then
             _ck ok "${id} ${host}: ${STOP_SERVICES} active${DNS_CHECK_NAME:+, answers ${DNS_CHECK_NAME}}"

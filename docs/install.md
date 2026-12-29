@@ -29,7 +29,7 @@ sudo jabs-dns-backup run --dry-run                 # nothing is written
 sudo /opt/jabs-dns-backup/deploy/install.sh --schedule "0 1 * * 2"
 ```
 
-`setup` creates a dedicated SSH key in `state/`, shows each node's host key fingerprints and pins them after you confirm, copies the key to the node (asks for the node user's password once), installs the sudo rule with `visudo -c` and finishes with `check`.
+`setup` creates a dedicated SSH key in `state/`, shows each node's host key fingerprints and pins them after you confirm, copies the key to the node (asks for the node user's password once), installs the sudo rule with `visudo -c` and the read-only helper `/usr/local/sbin/jabs-dns-quiesce` and finishes with `check`.
 
 Set `JOB_CRON` in `dns_backup.conf` to the same expression, so the dashboard shows the schedule.
 

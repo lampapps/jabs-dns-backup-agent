@@ -26,6 +26,17 @@ class ScriptsParse(unittest.TestCase):
                 self.assertEqual(run(["bash", "-n", str(ROOT / script)]).returncode, 0)
                 self.assertTrue(os.access(ROOT / script, os.X_OK))
 
+    def test_the_node_helper_is_posix_sh_and_executable(self):
+        helper = ROOT / "node/jabs-dns-quiesce"
+        self.assertEqual(run(["sh", "-n", str(helper)]).returncode, 0)
+        self.assertTrue(os.access(helper, os.X_OK))
+        self.assertTrue(helper.read_text(encoding="utf-8").startswith("#!/bin/sh\n"))
+
+    @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck not installed")
+    def test_shellcheck_node_helper(self):
+        result = run(["shellcheck", "-S", "warning", "node/jabs-dns-quiesce"], cwd=ROOT)
+        self.assertEqual(result.returncode, 0, result.stdout)
+
     @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck not installed")
     def test_shellcheck_deploy(self):
         result = run(["shellcheck", "-S", "error", "deploy/install.sh", "deploy/bootstrap.sh",

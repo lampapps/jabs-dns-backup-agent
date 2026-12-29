@@ -1,10 +1,10 @@
 # JABS DNS Backup Agent
 
-Creates a full compressed SD card image of each Raspberry Pi HA DNS node and writes it to a NAS, with no DNS downtime. It runs from a workstation as root, from cron, and drives the nodes over SSH: `keepalived` is stopped first so the virtual IP moves to the peer, the card is streamed to the NAS, the services are restarted, then the next node is done.
+Creates a full compressed SD card image of each Raspberry Pi HA DNS node and writes it to a NAS, with no DNS downtime. It runs from a workstation as root, from cron, and drives the nodes over SSH: `keepalived` is stopped first so the virtual IP moves to the peer, the card is flushed and remounted read-only, streamed to the NAS and remounted read-write, the services are restarted, then the next node is done.
 
 - Part of JABS; reports to the JABS dashboard (optional) and emails failures.
 - Scheduling is cron; no admin console. The `jabs-dns-backup` command does setup, checks, restore and updates.
-- Verifies every image and writes a `.sha256` file; will not stop a node unless a peer is serving.
+- Verifies every image (size, and that its filesystems are clean) and writes a `.sha256` file; will not stop a node unless a peer is serving.
 - Bash plus stdlib-only Python; no pip install.
 
 ## Requirements
@@ -32,7 +32,8 @@ Details, including why no service account is needed, are in [docs/install.md](do
 | --- | --- |
 | Install, scheduling, update | [docs/install.md](docs/install.md) |
 | Settings and `.env` | [docs/configuration.md](docs/configuration.md) |
-| Commands, restore, retention | [docs/usage.md](docs/usage.md) |
+| Commands, retention | [docs/usage.md](docs/usage.md) |
+| Restoring an image to an SD card | [docs/restore.md](docs/restore.md) |
 | Design and file layout | [docs/how-it-works.md](docs/how-it-works.md) |
 | Dashboard and email alerts | [docs/dashboard.md](docs/dashboard.md) |
 | Keys, sudo rule, permissions | [docs/security.md](docs/security.md) |

@@ -72,19 +72,24 @@ pin_host_key() {
     printf '%s\n' "$scan" >> "$KNOWN_HOSTS_FILE"
 }
 
-# install_sudoers HOST  →  copies the sudoers file to HOST, validates it there with visudo and installs it. It asks
-# for the node user's sudo password on the terminal.
-install_sudoers() {
-    local host="$1" tmp remote="/tmp/${NAME}.sudoers.$$" opt interactive=()
+# install_node_files HOST  →  copies the sudoers file (and, unless QUIESCE_NODE=false, the read-only helper) to HOST,
+# validates the sudoers file there with visudo and installs both. It asks for the node user's sudo password on the
+# terminal.
+install_node_files() {
+    local host="$1" tmp remote="/tmp/${NAME}.sudoers.$$" helper="/tmp/${NAME}.quiesce.$$" opt interactive=() steps ok=1
     for opt in "${SSH_OPTS[@]}"; do
         [[ "$opt" == BatchMode=yes ]] && opt=BatchMode=no
         interactive+=("$opt")
     done
     tmp="$(mktemp)"
     print_sudoers > "$tmp"
-    if scp "${SSH_OPTS[@]}" -q "$tmp" "${SSH_USER}@${host}:${remote}" \
-        && ssh "${interactive[@]}" -t "${SSH_USER}@${host}" \
-            "sudo sh -c 'visudo -cf ${remote} && install -m 440 -o root -g root ${remote} /etc/sudoers.d/${NAME}'; rm -f ${remote}"; then
+    steps="visudo -cf ${remote} && install -m 440 -o root -g root ${remote} /etc/sudoers.d/${NAME}"
+    scp "${SSH_OPTS[@]}" -q "$tmp" "${SSH_USER}@${host}:${remote}" || ok=0
+    if [[ "$QUIESCE_NODE" == true ]]; then
+        steps+=" && install -m 755 -o root -g root ${helper} ${REMOTE_QUIESCE}"
+        scp "${SSH_OPTS[@]}" -q "$QUIESCE_HELPER" "${SSH_USER}@${host}:${helper}" || ok=0
+    fi
+    if (( ok )) && ssh "${interactive[@]}" -t "${SSH_USER}@${host}" "sudo sh -c '${steps}'; rm -f ${remote} ${helper}"; then
         rm -f "$tmp"
         return 0
     fi
@@ -120,12 +125,17 @@ cmd_setup() {
             ssh-copy-id -i "$pub" -o "UserKnownHostsFile=${KNOWN_HOSTS_FILE}" -o StrictHostKeyChecking=yes \
                 "${SSH_USER}@${host}" || { warn "${host}: could not install the key"; continue; }
         fi
-        if node_sudo_missing "$host" >/dev/null; then
-            say "${host}: sudo rule in place"
+        local sudo_ok=1 helper_ok=1 helper_note=""
+        [[ "$QUIESCE_NODE" == true ]] && helper_note=" and ${REMOTE_QUIESCE}"
+        node_sudo_missing "$host" >/dev/null || sudo_ok=0
+        [[ "$QUIESCE_NODE" != true || "$(node_helper_state "$host")" == current ]] || helper_ok=0
+        if (( sudo_ok && helper_ok )); then
+            say "${host}: sudo rule${helper_note:+ and read-only helper} in place"
         else
-            say "${host}: the sudo rule is missing or incomplete"
-            if confirm "Install /etc/sudoers.d/${NAME} on ${host}?"; then
-                install_sudoers "$host" || warn "${host}: could not install it; use: ${NAME} sudoers"
+            (( sudo_ok )) || say "${host}: the sudo rule is missing or incomplete"
+            (( helper_ok )) || say "${host}: the read-only helper ${REMOTE_QUIESCE} is missing or outdated"
+            if confirm "Install /etc/sudoers.d/${NAME}${helper_note} on ${host}?"; then
+                install_node_files "$host" || warn "${host}: could not install it; use: ${NAME} sudoers (see docs/security.md)"
             fi
         fi
     done

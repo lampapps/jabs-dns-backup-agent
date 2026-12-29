@@ -42,15 +42,18 @@ Without `ssh-copy-id`, print the public key and append it to `~/.ssh/authorized_
 sudo cat /opt/jabs-dns-backup/state/id_ed25519.pub
 ```
 
-### 4. Install the sudo rule on each node
+### 4. Install the sudo rule and the read-only helper on each node
 
-`setup` offers to install `/etc/sudoers.d/jabs-dns-backup` on each node and validates it with `visudo -c` first (it asks for the node user's sudo password). To do it by hand:
+`setup` offers to install `/etc/sudoers.d/jabs-dns-backup` and `/usr/local/sbin/jabs-dns-quiesce` on each node and validates the rule with `visudo -c` first (it asks for the node user's sudo password). It does the same again when `check` finds the helper missing or different from this version's, for example after an update. To do it by hand:
 
 ```bash
 sudo jabs-dns-backup sudoers > jabs-dns-backup.sudoers
 scp jabs-dns-backup.sudoers pi@NODE:/tmp/
-ssh -t pi@NODE 'sudo sh -c "visudo -cf /tmp/jabs-dns-backup.sudoers && install -m 440 -o root -g root /tmp/jabs-dns-backup.sudoers /etc/sudoers.d/jabs-dns-backup"; rm -f /tmp/jabs-dns-backup.sudoers'
+scp /opt/jabs-dns-backup/node/jabs-dns-quiesce pi@NODE:/tmp/
+ssh -t pi@NODE 'sudo sh -c "visudo -cf /tmp/jabs-dns-backup.sudoers && install -m 440 -o root -g root /tmp/jabs-dns-backup.sudoers /etc/sudoers.d/jabs-dns-backup && install -m 755 -o root -g root /tmp/jabs-dns-quiesce /usr/local/sbin/jabs-dns-quiesce"; rm -f /tmp/jabs-dns-backup.sudoers /tmp/jabs-dns-quiesce'
 ```
+
+The helper is only needed with `QUIESCE_NODE=true` (the default).
 
 ### 5. Verify
 
@@ -66,9 +69,9 @@ It reports, per node, the pinned host key, key login and the sudo rights. Fix an
 | --- | --- |
 | Node reinstalled or its SSH host key changed | Check the change is expected, then run `sudo jabs-dns-backup setup` again (remove the old line with `sudo ssh-keygen -R NODE -f /opt/jabs-dns-backup/state/known_hosts` first). |
 | New node | Add it to `NODE_HOSTS`, run `setup`. |
-| `SD_DEVICE`, `STOP_SERVICES` or `SSH_USER` changed | Run `setup`: the sudo rule is checked against the settings and reinstalled when it differs. |
+| `SD_DEVICE`, `STOP_SERVICES`, `SSH_USER` or `QUIESCE_NODE` changed, or after an `update` | Run `setup`: the sudo rule and the read-only helper are checked and reinstalled when they differ. |
 | Key lost or suspected leaked | Remove the key line from `~/.ssh/authorized_keys` on every node, run `sudo jabs-dns-backup reset` (this also forgets the dashboard job id and pinned host keys), then `setup`. |
-| Retiring the agent | Delete `/etc/sudoers.d/jabs-dns-backup` and the key line in `authorized_keys` on each node. |
+| Retiring the agent | Delete `/etc/sudoers.d/jabs-dns-backup`, `/usr/local/sbin/jabs-dns-quiesce` and the key line in `authorized_keys` on each node. |
 
 ## On the workstation
 
@@ -94,11 +97,13 @@ Cmnd_Alias JABS_DNS_BACKUP = \
     /usr/bin/systemctl stop keepalived, \
     /usr/bin/systemctl start keepalived, \
     ... one stop and one start per service
+    /usr/local/sbin/jabs-dns-quiesce ro, \
+    /usr/local/sbin/jabs-dns-quiesce rw
 pi ALL=(root) NOPASSWD: JABS_DNS_BACKUP
 ```
 
-`dd` can only read the card (never write it) and `systemctl` can only stop or start the listed services. Print it for your settings with `jabs-dns-backup sudoers`. The older rule (`dd` and `systemctl` with any arguments) is root-equivalent and should be removed from the nodes.
+`dd` can only read the card (never write it) and `systemctl` can only stop or start the listed services. `jabs-dns-quiesce` is a short root-owned shell script (`node/jabs-dns-quiesce`) that takes only `ro` or `rw`: it syncs and remounts the node's block-device filesystems read-only (or back), and arms a timer that undoes it after 3 hours if the backup machine never does. It ignores the environment and runs nothing else. Print it for your settings with `jabs-dns-backup sudoers`. The older rule (`dd` and `systemctl` with any arguments) is root-equivalent and should be removed from the nodes.
 
 ## Restore
 
-`restore` refuses non-disk, mounted and root devices, verifies the checksum and sizes, and requires the device path to be typed.
+`restore` refuses non-disk, mounted and root devices, verifies the checksum and sizes, and requires the device path to be typed. See [restore.md](restore.md).

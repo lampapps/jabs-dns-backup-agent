@@ -26,13 +26,13 @@ Set `JOB_CRON` in `dns_backup.conf` to the same expression.
 
 ## Restoring to a new SD card
 
-Insert the card into the workstation, find it with `lsblk`, then:
+Insert the card into the workstation, find it with `lsblk`, unmount it, then:
 
 ```bash
-sudo jabs-dns-backup restore /mnt/nas-unas/backups/dns1/sd_image_20260501_030000.img.gz /dev/sdX
+sudo jabs-dns-backup restore /mnt/nas-unas/backups/pi4-1-dns/sd_image_20260501_030000.img.gz /dev/sdX
 ```
 
-`restore` refuses anything that is not a whole disk, a device that is mounted or holds the running system, a card smaller than the image, and an image whose `.sha256` does not match. You must type the device path to continue (`--yes` skips this). The restored card is an exact clone; put it in the node and it boots.
+`restore` refuses anything that is not a whole disk, a device that is mounted or holds the running system, a card smaller than the image, and an image whose `.sha256` does not match. You must type the device path to continue (`--yes` skips this). The restored card is an exact clone; put it in the node and it boots. Step-by-step instructions, card sizes and fixes are in [restore.md](restore.md).
 
 ## Retention
 
